@@ -87,7 +87,6 @@ def run_assessment_transformation(
                 assessment.save(using=alias, update_fields=[
                     'transformation_status', 'transformation_payload', 'updated_at'])
                 return {'status': 'FAILED', 'error': str(exc)}
-
             accepted = result.get('accepted_count', 0)
             if accepted == 0:
                 assessment.transformation_status = 'FAILED'

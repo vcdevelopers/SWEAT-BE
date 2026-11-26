@@ -670,11 +670,33 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
     def transformation_status_view(self, request, pk=None):
         """GET /api/v1/tenant/assessments/<id>/transformation/ — what was produced, and how."""
         assessment = self.get_object()
+        payload = dict(assessment.transformation_payload or {})
+        milestones = payload.get('milestones')
+        if isinstance(milestones, dict):
+            from .services_media import build_signed_media_url
+            signed_milestones = {}
+            for key, val in milestones.items():
+                if isinstance(val, dict) and val.get('url'):
+                    raw_url = str(val['url'])
+                    rel_path = raw_url
+                    if rel_path.startswith('/media/'):
+                        rel_path = rel_path[len('/media/'):]
+                    elif rel_path.startswith('media/'):
+                        rel_path = rel_path[len('media/'):]
+                    rel_path = rel_path.split('?')[0]
+                    signed_milestones[key] = {
+                        **val,
+                        'url': build_signed_media_url(rel_path),
+                    }
+                else:
+                    signed_milestones[key] = val
+            payload['milestones'] = signed_milestones
+
         return Response({
             'status': assessment.transformation_status,
             'generated_at': assessment.transformation_generated_at.isoformat()
                             if assessment.transformation_generated_at else None,
-            **(assessment.transformation_payload or {}),
+            **payload,
         }, status=status.HTTP_200_OK)
 
     def test_library(self, request):

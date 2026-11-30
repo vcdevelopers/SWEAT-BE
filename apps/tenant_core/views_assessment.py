@@ -33,15 +33,16 @@ from django.utils import timezone
 from config.routers import get_tenant_db_alias
 from .models_assessment import MemberAssessment, AssessmentTestProgression
 from .models_org import Organization, Branch
-from .models_crm import UserProfile
+from .models_crm import UserProfile, Lead, LeadSource
 from .models_catalog import Package
 from .serializers_assessment import (
     MemberAssessmentDetailSerializer, MemberAssessmentWriteSerializer,
     AssessmentApprovalSerializer, AssessmentTestProgressionSerializer,
-    ProgressionApprovalSerializer,
+    ProgressionApprovalSerializer, AssessmentLeadIntakeSerializer,
 )
 from .permissions import RequireActiveTenantAndOrg, TenantRBACPermission
 from .services_assessment import AssessmentEngineService
+from .services_crm import CRMLeadService
 from .services_assessment_screening import evaluate_safety_readiness
 from .services_assessment_metrics import calculate_metabolic_nutrition_plan
 from .services_assessment_progress import compare_assessments, approve_progression
@@ -138,6 +139,7 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         'transformation_status_view': 'performance.assessments.view',
         'transformation': 'performance.assessments.edit',
         'create': 'performance.assessments.create',
+        'register_lead': 'performance.assessments.create',
         'update': 'performance.assessments.edit',
         'partial_update': 'performance.assessments.edit',
         'capture_photos': 'performance.assessments.edit',
@@ -210,6 +212,10 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         trainer_id = (params.get('conducted_by') or params.get('trainer_id') or '').strip()
         if trainer_id:
             qs = qs.filter(conducted_by_trainer_id=trainer_id)
+
+        user_profile_id = (params.get('user_profile_id') or '').strip()
+        if user_profile_id:
+            qs = qs.filter(user_profile_id=user_profile_id)
 
         date_from = (params.get('date_from') or params.get('start_date') or '').strip()
         date_to = (params.get('date_to') or params.get('end_date') or '').strip()
@@ -319,6 +325,21 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             'updated_at': instance.updated_at.isoformat() if instance.updated_at else None,
         }
 
+    @staticmethod
+    def _member_has_completed_initial(alias: str, org, user_profile, exclude_id=None) -> bool:
+        """Return True if the member already has an APPROVED first baseline (INITIAL) assessment."""
+        if not user_profile:
+            return False
+        qs = MemberAssessment.objects.using(alias).filter(
+            organization=org,
+            user_profile=user_profile,
+            assessment_type='INITIAL',
+            status='APPROVED',
+        )
+        if exclude_id:
+            qs = qs.exclude(id=exclude_id)
+        return qs.exists()
+
     def create(self, request, *args, **kwargs):
         alias, org = _resolve_db_and_org(request)
         write_ser = MemberAssessmentWriteSerializer(data=request.data)
@@ -330,6 +351,17 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             user_profile = UserProfile.objects.using(alias).filter(id=val['user_profile_id']).first()
         elif getattr(request.user, 'user_type', None) == 'MEMBER':
             user_profile = UserProfile.objects.using(alias).filter(user=request.user).first()
+
+        if val.get('assessment_type', 'INITIAL') == 'INITIAL' and self._member_has_completed_initial(alias, org, user_profile):
+            return Response(
+                {
+                    'error': (
+                        'This member has already completed their first baseline assessment test. '
+                        'Only reassessment or progress check assessments are allowed.'
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         user_name = ''
         user_phone = ''
@@ -348,6 +380,7 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             branch = Branch.objects.using(alias).filter(organization=org, status='ACTIVE').first()
 
         prev_assessment = MemberAssessment.objects.using(alias).filter(id=val['previous_assessment_id']).first() if val.get('previous_assessment_id') else None
+        lead = Lead.objects.using(alias).filter(id=val['lead_id'], organization=org).first() if val.get('lead_id') else None
 
         # Safety Gate Evaluation
         health_screening = val.get('health_screening') or {}
@@ -397,7 +430,7 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         age = _derive_age(dob) if dob else None
 
         assessment = MemberAssessment.objects.using(alias).create(
-            organization=org, branch=branch, user_profile=user_profile, previous_assessment=prev_assessment,
+            organization=org, branch=branch, user_profile=user_profile, lead=lead, previous_assessment=prev_assessment,
             member_date_of_birth=dob or None, member_age_years=age, member_sex=sex,
             member_name=name, member_phone=phone, conducted_by_trainer=trainer, assessment_type=val.get('assessment_type', 'INITIAL'),
             training_experience=val.get('training_experience', 'BEGINNER'), current_activity_level=act,
@@ -425,11 +458,101 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         )
         return Response(MemberAssessmentDetailSerializer(assessment, context={'request': request}).data, status=status.HTTP_201_CREATED)
 
+    def register_lead(self, request):
+        """
+        POST /api/v1/tenant/assessments/register-lead/
+
+        Creates (or deduplicates) a CRM Lead for a walk-in / non-member at assessment intake.
+        Does NOT create a Member (UserProfile); conversion to Member happens from the Leads panel.
+        """
+        if getattr(request.user, 'user_type', None) == 'MEMBER':
+            return Response(
+                {'error': 'Permission denied. Staff role required to register a lead.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        alias, org = _resolve_db_and_org(request)
+        if not org:
+            return Response({'error': 'Organization context not resolved.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        ser = AssessmentLeadIntakeSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        val = ser.validated_data
+
+        full_name = (val['full_name'] or '').strip()
+        if not full_name:
+            return Response({'error': 'Full name is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        parts = full_name.split(None, 1)
+        first_name = parts[0]
+        last_name = parts[1] if len(parts) > 1 else ''
+
+        branch = None
+        if val.get('branch_id'):
+            branch = Branch.objects.using(alias).filter(id=val['branch_id'], organization=org).first()
+        if not branch:
+            branch = Branch.objects.using(alias).filter(organization=org, status='ACTIVE').first()
+
+        lead_source = (
+            LeadSource.objects.using(alias)
+            .filter(organization=org, code__in=['WALK_IN', 'ASSESSMENT'], status='ACTIVE')
+            .first()
+        )
+
+        extra_fields = {}
+        if val.get('gender'):
+            extra_fields['gender'] = val['gender']
+        if val.get('date_of_birth'):
+            extra_fields['date_of_birth'] = val['date_of_birth']
+        if val.get('fitness_goal'):
+            extra_fields['fitness_goal'] = val['fitness_goal']
+
+        lead = CRMLeadService.create_lead(
+            organization=org,
+            first_name=first_name,
+            last_name=last_name,
+            phone=(val['phone'] or '').strip(),
+            email=(val.get('email') or '').strip() or None,
+            branch=branch,
+            lead_source=lead_source,
+            actor_user=request.user,
+            extra_fields=extra_fields or None,
+            attribution_data={'platform': 'Assessment Intake'},
+            deduplicate=True,
+            db_alias=alias,
+        )
+
+        return Response(
+            {
+                'lead_id': str(lead.id),
+                'name': f"{lead.first_name} {lead.last_name}".strip(),
+                'phone': lead.phone_normalized or (val['phone'] or '').strip(),
+                'email': lead.email_normalized or '',
+                'gender': lead.gender or '',
+                'date_of_birth': lead.date_of_birth.isoformat() if lead.date_of_birth else None,
+                'branch_id': str(lead.branch_id) if lead.branch_id else None,
+                'current_status': lead.current_status,
+                'converted_user_profile_id': str(lead.converted_user_profile_id) if lead.converted_user_profile_id else None,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
     def partial_update(self, request, pk=None):
         alias, org = _resolve_db_and_org(request)
         instance = self.get_object()
         write_ser = MemberAssessmentWriteSerializer(instance, data=request.data, partial=True)
         write_ser.is_valid(raise_exception=True)
+        if write_ser.validated_data.get('assessment_type') == 'INITIAL' and self._member_has_completed_initial(
+            alias, org, instance.user_profile, exclude_id=instance.id
+        ):
+            return Response(
+                {
+                    'error': (
+                        'This member has already completed their first baseline assessment test. '
+                        'Only reassessment or progress check assessments are allowed.'
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         write_ser.save()
 
         if instance.measured_height_cm and instance.measured_weight_kg:

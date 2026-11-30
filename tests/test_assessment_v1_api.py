@@ -23,7 +23,7 @@ from rest_framework.test import APIRequestFactory, force_authenticate
 from apps.tenant_core.models_assessment import MemberAssessment, AssessmentTestProgression
 from apps.tenant_core.models_org import Organization, Location, Branch
 from apps.tenant_core.models_users import TenantUser
-from apps.tenant_core.models_crm import UserProfile
+from apps.tenant_core.models_crm import UserProfile, Lead
 from apps.tenant_core.views_assessment import AssessmentSessionViewSet, AssessmentProgressionViewSet
 from config.routers import set_tenant_db_alias
 
@@ -239,3 +239,160 @@ class AssessmentApiTestCase(TestCase):
         self.assertEqual(resp_coach.status_code, status.HTTP_200_OK)
         self.assertEqual(resp_coach.data['next_progression_target'], 'Bodyweight Squat')
         self.assertEqual(resp_coach.data['coach_approved_by'], self.coach.id)
+
+    def test_cannot_create_second_initial_assessment_after_approved_initial(self):
+        """Once a member completes an INITIAL assessment (APPROVED), only reassessment/progress check are allowed."""
+        MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            user_profile=self.member_profile,
+            assessment_type='INITIAL',
+            status='APPROVED',
+        )
+        view = AssessmentSessionViewSet.as_view({'post': 'create'})
+
+        # Second INITIAL must be rejected with 400
+        req_initial = self.factory.post(
+            '/api/v1/tenant/assessments/',
+            {
+                'user_profile_id': str(self.member_profile.id),
+                'branch_id': str(self.branch.id),
+                'assessment_type': 'INITIAL',
+            },
+            format='json',
+        )
+        force_authenticate(req_initial, user=self.coach)
+        resp_initial = view(req_initial)
+        self.assertEqual(resp_initial.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('first baseline assessment test', resp_initial.data['error'])
+
+        # REASSESSMENT and PROGRESS_CHECK remain allowed
+        for atype, expected_stored in (('REASSESSMENT', 'MONTHLY'), ('PROGRESS_CHECK', 'QUARTERLY')):
+            req_follow = self.factory.post(
+                '/api/v1/tenant/assessments/',
+                {
+                    'user_profile_id': str(self.member_profile.id),
+                    'branch_id': str(self.branch.id),
+                    'assessment_type': atype,
+                },
+                format='json',
+            )
+            force_authenticate(req_follow, user=self.coach)
+            resp_follow = view(req_follow)
+            self.assertEqual(resp_follow.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(resp_follow.data['assessment_type'], expected_stored)
+
+    def test_can_create_initial_assessment_if_prior_initial_not_approved(self):
+        """A cancelled or draft INITIAL assessment does not block starting a new INITIAL assessment."""
+        MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            user_profile=self.member_profile,
+            assessment_type='INITIAL',
+            status='CANCELLED',
+        )
+        view = AssessmentSessionViewSet.as_view({'post': 'create'})
+        req = self.factory.post(
+            '/api/v1/tenant/assessments/',
+            {
+                'user_profile_id': str(self.member_profile.id),
+                'branch_id': str(self.branch.id),
+                'assessment_type': 'INITIAL',
+            },
+            format='json',
+        )
+        force_authenticate(req, user=self.coach)
+        resp = view(req)
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+
+    def test_list_assessments_filters_by_user_profile_id(self):
+        """GET /api/v1/tenant/assessments/?user_profile_id=... returns only that member's records."""
+        other_user = self._make_user('other', 'MEMBER')
+        other_profile = UserProfile.objects.using(DB).create(
+            user=other_user,
+            preferred_branch=self.branch,
+            member_status='ACTIVE',
+            member_type='MEMBER',
+            first_name_snapshot='Other',
+            last_name_snapshot='Member',
+        )
+        MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            user_profile=self.member_profile,
+            assessment_type='INITIAL',
+            status='APPROVED',
+        )
+        MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            user_profile=other_profile,
+            assessment_type='INITIAL',
+            status='APPROVED',
+        )
+        view = AssessmentSessionViewSet.as_view({'get': 'list'})
+        req = self.factory.get(
+            f'/api/v1/tenant/assessments/?user_profile_id={self.member_profile.id}&assessment_type=INITIAL&status=APPROVED'
+        )
+        force_authenticate(req, user=self.coach)
+        resp = view(req)
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['count'], 1)
+
+    def test_register_lead_creates_lead_only_and_links_assessment(self):
+        """Walk-in intake registers a Lead (not a UserProfile) and links it to the assessment."""
+        initial_profile_count = UserProfile.objects.using(DB).count()
+        lead_view = AssessmentSessionViewSet.as_view({'post': 'register_lead'})
+        req = self.factory.post(
+            '/api/v1/tenant/assessments/register-lead/',
+            {
+                'full_name': 'Priya Sharma',
+                'phone': '+919876543210',
+                'email': 'priya@example.com',
+                'gender': 'FEMALE',
+                'date_of_birth': '1995-06-15',
+                'notes': 'Walk-in assessment intake note',
+                'branch_id': str(self.branch.id),
+            },
+            format='json',
+        )
+        force_authenticate(req, user=self.coach)
+        resp = lead_view(req)
+
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        lead_id = resp.data['lead_id']
+        self.assertTrue(Lead.objects.using(DB).filter(id=lead_id, organization=self.org).exists())
+        self.assertEqual(UserProfile.objects.using(DB).count(), initial_profile_count)
+
+        # Creating assessment with lead_id links MemberAssessment.lead without creating a UserProfile
+        create_view = AssessmentSessionViewSet.as_view({'post': 'create'})
+        req_create = self.factory.post(
+            '/api/v1/tenant/assessments/',
+            {
+                'lead_id': lead_id,
+                'member_name': 'Priya Sharma',
+                'member_phone': '+919876543210',
+                'branch_id': str(self.branch.id),
+                'assessment_type': 'INITIAL',
+            },
+            format='json',
+        )
+        force_authenticate(req_create, user=self.coach)
+        resp_create = create_view(req_create)
+        self.assertEqual(resp_create.status_code, status.HTTP_201_CREATED)
+        created = MemberAssessment.objects.using(DB).get(id=resp_create.data['id'])
+        self.assertEqual(str(created.lead_id), lead_id)
+        self.assertIsNone(created.user_profile_id)
+        self.assertEqual(UserProfile.objects.using(DB).count(), initial_profile_count)
+
+    def test_member_cannot_register_lead_from_assessment_intake(self):
+        """Members receive HTTP 403 Forbidden if they attempt to call register-lead."""
+        lead_view = AssessmentSessionViewSet.as_view({'post': 'register_lead'})
+        req = self.factory.post(
+            '/api/v1/tenant/assessments/register-lead/',
+            {'full_name': 'Test Walkin', 'phone': '+919811112222'},
+            format='json',
+        )
+        force_authenticate(req, user=self.member_user)
+        resp = lead_view(req)
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)

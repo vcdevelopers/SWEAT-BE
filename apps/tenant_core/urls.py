@@ -430,6 +430,7 @@ urlpatterns = [
     path('community/audit-logs/', views_community.CommunityAdminAuditLogsView.as_view(), name='admin-community-audit-logs'),
 
     path('assessments/test-library/', AssessmentSessionViewSet.as_view({'get': 'test_library'}), name='assessment-test-library'),
+    path('assessments/register-lead/', AssessmentSessionViewSet.as_view({'post': 'register_lead'}), name='assessment-register-lead'),
     path('assessments/<uuid:pk>/capture/', AssessmentSessionViewSet.as_view({'post': 'capture_photos'}), name='assessment-capture'),
     path('assessments/<uuid:pk>/transformation/', AssessmentSessionViewSet.as_view({'post': 'transformation', 'get': 'transformation_status_view'}), name='assessment-transformation'),
     path('assessments/<uuid:pk>/scan/', AssessmentSessionViewSet.as_view({'get': 'scan_status_view'}), name='assessment-scan-status'),

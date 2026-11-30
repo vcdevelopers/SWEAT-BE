@@ -321,6 +321,7 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
 
 class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
     user_profile_id = serializers.UUIDField(required=False, allow_null=True)
+    lead_id = serializers.UUIDField(required=False, allow_null=True)
     branch_id = serializers.UUIDField(required=False, allow_null=True)
     previous_assessment_id = serializers.UUIDField(required=False, allow_null=True)
     package_id = serializers.UUIDField(required=False, allow_null=True)
@@ -371,6 +372,7 @@ class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
         model = MemberAssessment
         fields = [
             'user_profile_id',
+            'lead_id',
             'branch_id',
             'previous_assessment_id',
             'package_id',
@@ -414,6 +416,18 @@ class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
             'workout_prescription',
             'diet_prescription',
         ]
+
+
+class AssessmentLeadIntakeSerializer(serializers.Serializer):
+    """Validates walk-in / non-member details to register a CRM Lead from assessment intake."""
+    full_name = serializers.CharField(max_length=150)
+    phone = serializers.CharField(max_length=32)
+    email = serializers.EmailField(required=False, allow_blank=True, default='')
+    gender = serializers.CharField(max_length=30, required=False, allow_blank=True, default='')
+    date_of_birth = serializers.DateField(required=False, allow_null=True, default=None)
+    branch_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    fitness_goal = serializers.CharField(max_length=100, required=False, allow_blank=True, default='')
+    notes = serializers.CharField(max_length=1000, required=False, allow_blank=True, default='')
 
 
 class AssessmentApprovalSerializer(serializers.Serializer):

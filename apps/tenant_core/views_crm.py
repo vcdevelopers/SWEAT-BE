@@ -32,7 +32,7 @@ import re
 from typing import Optional, Set
 from django.db.models import Q, Count
 from django.utils import timezone
-from django.utils.dateparse import parse_datetime
+from django.utils.dateparse import parse_datetime, parse_date
 from django.shortcuts import get_object_or_404
 from django.core.exceptions import ValidationError
 from rest_framework.exceptions import PermissionDenied
@@ -3532,6 +3532,18 @@ class SalesFollowupTaskViewSet(viewsets.ModelViewSet):
             qs = qs.filter(status__in=['PENDING', 'IN_PROGRESS'], priority__in=['HIGH', 'URGENT'])
         elif due_filter == 'completed':
             qs = qs.filter(status='COMPLETED')
+
+        date_from = self.request.query_params.get('date_from')
+        if date_from:
+            parsed_from = parse_date(date_from)
+            if parsed_from:
+                qs = qs.filter(due_at__date__gte=parsed_from)
+
+        date_to = self.request.query_params.get('date_to')
+        if date_to:
+            parsed_to = parse_date(date_to)
+            if parsed_to:
+                qs = qs.filter(due_at__date__lte=parsed_to)
 
         q = self.request.query_params.get('search') or self.request.query_params.get('q')
         if q:

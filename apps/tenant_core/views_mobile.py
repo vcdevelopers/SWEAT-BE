@@ -2505,27 +2505,42 @@ class MobileBookClassView(APIView):
                 models.Q(start_date__lte=_occ_date) | models.Q(start_date__isnull=True)
             )
             .select_related('package', 'package_version', 'program')
+            .prefetch_related('entitlements')
             .order_by('end_date', 'start_date')
         )
         active_membership = None
         _occ_branch_id = getattr(occurrence, 'branch_id', None)
+
+        def _pack_has_sessions(_m):
+            # True if the pack has any ACTIVE session/credit entitlement with units left.
+            for _e in _m.entitlements.all():
+                if _e.status == 'ACTIVE' and (_e.is_unlimited or (_e.allocated_units or 0) > (_e.consumed_units or 0)):
+                    return True
+            return False
+
+        def _pick_membership(_qs):
+            # _qs is ordered by soonest expiry. Prefer, in order:
+            #   1) branch-match pack that still HAS sessions, 2) any pack that still HAS sessions,
+            #   3) branch-match pack, 4) first pack. This stops an EXHAUSTED same-program pack
+            #   (e.g. a used-up Performance 36 expiring soonest) from being selected over a valid
+            #   pack (e.g. a Transform+144) and failing with a false "0 credits" error.
+            _cands = list(_qs)
+            if not _cands:
+                return None
+            _branch = [_m for _m in _cands if _occ_branch_id and str(getattr(_m, 'home_branch_id', '')) == str(_occ_branch_id)]
+            for _group in (_branch, _cands):
+                for _m in _group:
+                    if _pack_has_sessions(_m):
+                        return _m
+            return _branch[0] if _branch else _cands[0]
+
         if prog_id:
             _prog_qs = active_mems_qs.filter(
                 models.Q(program_id=prog_id) | models.Q(package__program_id=prog_id)
             )
-            # Prefer a pack whose HOME branch matches this class's branch, so the booking uses a
-            # home session (no passport) instead of being treated as cross-branch. Without this, a
-            # member with two same-program packs at different branches could get the wrong-branch
-            # pack and a false "no passport" error.
-            active_membership = (
-                (_prog_qs.filter(home_branch_id=_occ_branch_id).first() if _occ_branch_id else None)
-                or _prog_qs.first()
-            )
+            active_membership = _pick_membership(_prog_qs)
         if not active_membership:
-            active_membership = (
-                (active_mems_qs.filter(home_branch_id=_occ_branch_id).first() if _occ_branch_id else None)
-                or active_mems_qs.first()
-            )
+            active_membership = _pick_membership(active_mems_qs)
 
         if not active_membership:
             return Response(

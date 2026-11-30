@@ -1440,6 +1440,15 @@ class MobileScheduleView(APIView):
         member_has_passport = False
         member_has_passport_entitlement = False
 
+        date_str = request.query_params.get('date')
+        requested_target_date = None
+        if date_str:
+            try:
+                requested_target_date = datetime.strptime(date_str, '%Y-%m-%d').date()
+            except ValueError:
+                pass
+        membership_date = requested_target_date or timezone.now().date()
+
         if user:
             user_profile = _get_or_create_user_profile(user, alias)
             if not user_profile and getattr(user, 'email', None):
@@ -1448,8 +1457,8 @@ class MobileScheduleView(APIView):
                 # Retrieve all active memberships of the member to identify purchased program packages
                 active_mems = list(
                     Membership.objects.using(alias)
-                    .filter(user_profile=user_profile, status='ACTIVE', end_date__gte=timezone.now().date())
-                    .filter(models.Q(start_date__lte=timezone.now().date()) | models.Q(start_date__isnull=True))
+                    .filter(user_profile=user_profile, status='ACTIVE', end_date__gte=membership_date)
+                    .filter(models.Q(start_date__lte=membership_date) | models.Q(start_date__isnull=True))
                     .select_related('program', 'package', 'package_version', 'home_branch', 'purchase_branch')
                     .order_by('-created_at')
                 )
@@ -1554,14 +1563,7 @@ class MobileScheduleView(APIView):
         now = timezone.now()
         local_now = now.astimezone(local_tz)
 
-        date_str = request.query_params.get('date')
-        if date_str:
-            try:
-                target_date = datetime.strptime(date_str, '%Y-%m-%d').date()
-            except ValueError:
-                target_date = local_now.date()
-        else:
-            target_date = local_now.date()
+        target_date = requested_target_date or local_now.date()
 
         # Compute authoritative studio-local calendar day window converted to UTC
         from datetime import time as dt_time, timezone as dt_timezone

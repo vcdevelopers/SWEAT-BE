@@ -10,7 +10,7 @@ Regression Test Suite for SWEAT Member Portal Business Logic Audit:
 
 import uuid
 from decimal import Decimal
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone as dt_timezone
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
@@ -240,6 +240,122 @@ class MemberPortalBusinessLogicAuditTests(TestCase):
             valid_from=timezone.now(),
             valid_until=timezone.now() + timedelta(days=14),
         )
+
+    def test_mobile_schedule_uses_membership_valid_on_class_date_and_booking_consumes_it(self):
+        today = timezone.now().date()
+        target_date = today + timedelta(days=1)
+        self.branch_andheri.timezone = 'UTC'
+        self.branch_andheri.save(using=DB, update_fields=['timezone'])
+
+        self.membership.end_date = today
+        self.membership.save(using=DB, update_fields=['end_date'])
+
+        elite_program = Program.objects.using(DB).create(
+            organization=self.org_real,
+            name='Elite Universal',
+            code=f"ELITE-{uuid.uuid4().hex[:6]}",
+            status='ACTIVE',
+        )
+        elite_package = Package.objects.using(DB).create(
+            organization=self.org_real,
+            program=elite_program,
+            name='Elite Universal Pack',
+            code=f"ELITE-PKG-{uuid.uuid4().hex[:6]}",
+            status='ACTIVE',
+        )
+        elite_version = PackageVersion.objects.using(DB).create(
+            package=elite_package,
+            version_number=1,
+            name_snapshot='Elite Universal v1',
+            duration_value=168,
+            duration_unit='DAYS',
+            validity_days=168,
+            effective_from=timezone.now(),
+            created_by_user=self.member_user,
+            status='ACTIVE',
+        )
+        elite_membership = Membership.objects.using(DB).create(
+            user_profile=self.member_profile,
+            program=elite_program,
+            package=elite_package,
+            package_version=elite_version,
+            purchase_branch=self.branch_andheri,
+            home_branch=self.branch_andheri,
+            status='ACTIVE',
+            start_date=target_date,
+            end_date=target_date + timedelta(days=167),
+            membership_number=f"MEM-ELITE-{uuid.uuid4().hex[:6]}",
+            parq_status='COMPLETED',
+        )
+        elite_entitlement = MembershipEntitlement.objects.using(DB).create(
+            membership=elite_membership,
+            entitlement_type='CREDIT_WALLET',
+            allocated_units=Decimal('5.00'),
+            consumed_units=Decimal('0.00'),
+            status='ACTIVE',
+            valid_from=timezone.now(),
+            valid_until=timezone.now() + timedelta(days=168),
+        )
+
+        class_start = datetime.combine(
+            target_date,
+            datetime.min.time().replace(hour=12),
+            tzinfo=dt_timezone.utc,
+        )
+        occurrence = ClassOccurrence.objects.using(DB).create(
+            branch=self.branch_andheri,
+            class_template=self.tpl_glutes,
+            occurrence_date=target_date,
+            start_at=class_start,
+            end_at=class_start + timedelta(minutes=50),
+            status='OPEN',
+            capacity=10,
+        )
+
+        today_request = self.factory.get(
+            f'/api/v1/mobile/schedule/?date={today.isoformat()}',
+            HTTP_X_TENANT_SLUG='sweat',
+        )
+        force_authenticate(today_request, user=self.member_user)
+        today_response = MobileScheduleView.as_view()(today_request)
+        self.assertEqual(today_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [package['package_name'] for package in today_response.data['purchased_programs']],
+            [self.package.name],
+        )
+
+        target_request = self.factory.get(
+            f'/api/v1/mobile/schedule/?date={target_date.isoformat()}',
+            HTTP_X_TENANT_SLUG='sweat',
+        )
+        force_authenticate(target_request, user=self.member_user)
+        target_response = MobileScheduleView.as_view()(target_request)
+        self.assertEqual(target_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [package['package_name'] for package in target_response.data['purchased_programs']],
+            [elite_package.name],
+        )
+        target_slot = next(
+            slot for slot in target_response.data['slots']
+            if slot['id'] == str(occurrence.id)
+        )
+        self.assertTrue(target_slot['is_included'])
+        self.assertTrue(target_slot['is_credit_based'])
+
+        booking_request = self.factory.post(
+            f'/api/v1/mobile/schedule/{occurrence.id}/book/',
+            data={'occurrence_id': str(occurrence.id)},
+            format='json',
+            HTTP_X_TENANT_SLUG='sweat',
+        )
+        force_authenticate(booking_request, user=self.member_user)
+        booking_response = MobileBookClassView.as_view()(booking_request, occurrence_id=str(occurrence.id))
+        self.assertEqual(booking_response.status_code, status.HTTP_201_CREATED)
+
+        elite_entitlement.refresh_from_db(using=DB)
+        self.entitlement.refresh_from_db(using=DB)
+        self.assertEqual(elite_entitlement.consumed_units, Decimal('1.00'))
+        self.assertEqual(self.entitlement.consumed_units, Decimal('0.00'))
 
     # -------------------------------------------------------------------------
     # ISSUE 1: BRANCH DROPDOWN

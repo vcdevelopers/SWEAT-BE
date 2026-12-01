@@ -156,7 +156,7 @@ class BookingViewSet(viewsets.ModelViewSet):
         'destroy': 'ops.bookings.delete',
         'cancel': 'ops.bookings.edit',
         'reschedule': 'ops.bookings.edit',
-        'record_attendance': 'ops.bookings.edit',
+        'record_attendance': 'members.attendance.create',
         'reconcile_attendance': 'ops.bookings.view',
         'promote_waitlist': 'ops.bookings.edit',
     }

@@ -679,6 +679,11 @@ class MembershipLifecycleService:
                 old_status = membership.status
                 membership.status = 'ACTIVE'
                 membership.save(using=alias, update_fields=['status', 'updated_at'])
+                # Heal a profile left stuck on the invalid 'FROZEN' member_status by an older freeze.
+                up = membership.user_profile
+                if up is not None and up.member_status not in ('ACTIVE', 'INACTIVE'):
+                    up.member_status = 'ACTIVE'
+                    up.save(using=alias, update_fields=['member_status', 'updated_at'])
                 MembershipStatusHistory.objects.using(alias).create(
                     membership=membership,
                     from_status=old_status,

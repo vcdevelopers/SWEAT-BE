@@ -156,7 +156,7 @@ class BookingViewSet(viewsets.ModelViewSet):
         'destroy': 'ops.bookings.delete',
         'cancel': 'ops.bookings.edit',
         'reschedule': 'ops.bookings.edit',
-        'record_attendance': 'ops.bookings.edit',
+        'record_attendance': 'members.attendance.create',
         'reconcile_attendance': 'ops.bookings.view',
         'promote_waitlist': 'ops.bookings.edit',
     }
@@ -1463,6 +1463,71 @@ class CRMClassPassScanView(APIView):
         except Exception:
             return 'Class'
 
+    @staticmethod
+    def _same_person_profile_ids(profile, alias):
+        """Profile ids for the same person across duplicate accounts (match by phone last-10
+        or the email base, since migrated duplicates share a number/email with a suffix)."""
+        import re
+        from django.db.models import Q
+        from .models_workforce import UserProfile
+        ids = set()
+        if not profile:
+            return ids
+        ids.add(profile.id)
+        u = getattr(profile, 'user', None)
+        if not u:
+            return ids
+        phone10 = re.sub(r'\D', '', str(getattr(u, 'phone', '') or ''))[-10:]
+        email = str(getattr(u, 'email', '') or '').strip().lower()
+        email_base = re.sub(r'(\.deact\.[0-9a-f]+|\.\d+)+$', '', email)
+        conds = []
+        if len(phone10) == 10:
+            conds.append(Q(user__phone__contains=phone10))
+        if email_base and '@' in email_base:
+            conds.append(Q(user__email__istartswith=email_base))
+        if conds:
+            q = conds[0]
+            for c in conds[1:]:
+                q |= c
+            for pid in UserProfile.objects.using(alias).filter(q).values_list('id', flat=True):
+                ids.add(pid)
+        return ids
+
+    @classmethod
+    def _find_confirmed_booking(cls, profile, occ_id, alias):
+        """The member's live booking for THIS occurrence, across their duplicate accounts."""
+        from .models_bookings import Booking
+        ids = cls._same_person_profile_ids(profile, alias)
+        if not ids:
+            return None
+        return (Booking.objects.using(alias)
+                .filter(occurrence_id=occ_id, user_profile_id__in=list(ids),
+                        status__in=['CONFIRMED', 'COMPLETED', 'RESERVED'])
+                .select_related('user_profile__user', 'occurrence__class_template', 'occurrence__branch')
+                .order_by('-booked_at').first())
+
+    @staticmethod
+    def _ensure_pass_for_booking(booking, alias):
+        """Find (or issue) the ACTIVE access pass for a booking so IN/OUT can be toggled."""
+        from .models_attendance import AccessPass
+        from .services_access_control import hash_qr_token, generate_booking_qr_token
+        from django.conf import settings as _settings
+        from datetime import timedelta as _td
+        ap = (AccessPass.objects.using(alias).filter(booking=booking)
+              .exclude(status='CANCELLED').order_by('-created_at').first())
+        if ap:
+            return ap
+        occ = booking.occurrence
+        now = timezone.now()
+        start_at = getattr(occ, 'start_at', None)
+        end_at = getattr(occ, 'end_at', None)
+        vfrom = (start_at - _td(hours=2)) if start_at else now
+        vuntil = ((end_at or (start_at + _td(hours=1))) + _td(hours=2)) if start_at else (now + _td(hours=2))
+        th = hash_qr_token(generate_booking_qr_token(str(booking.id), _settings.SECRET_KEY))
+        return AccessPass.objects.using(alias).create(
+            booking=booking, user_profile=booking.user_profile, branch=occ.branch,
+            token_hash=th, pass_type='CLASS_BOOKING', valid_from=vfrom, valid_until=vuntil, status='ACTIVE')
+
     def post(self, request):
         alias = _get_db(request)
         from .services_access_control import hash_qr_token
@@ -1524,11 +1589,29 @@ class CRMClassPassScanView(APIView):
                             status=status.HTTP_200_OK)
 
         booking = ap.booking
+
+        # Robust resolution for "the scanner picks the wrong one": the scanned pass may point
+        # at a cancelled booking, an old re-booking, or one of the member's duplicate accounts.
+        # If it isn't a LIVE booking for THIS class, fall back to the member's confirmed booking
+        # for this occurrence (matched across their duplicate accounts) and re-point to its pass.
+        _live = (
+            booking is not None
+            and str(getattr(booking, 'occurrence_id', '')) == occ_id
+            and getattr(booking, 'status', None) in ('CONFIRMED', 'COMPLETED', 'RESERVED')
+        )
+        if not _live:
+            alt = self._find_confirmed_booking(ap.user_profile, occ_id, alias)
+            if alt is not None:
+                booking = alt
+                ap = self._ensure_pass_for_booking(alt, alias)
+                token_hash = ap.token_hash
+
         member_name = self._member_name(ap.user_profile)
         member_number = getattr(ap.user_profile, 'member_number', None) or ''
 
-        # Class-specific: the pass's booking must be for THIS class session.
-        if not booking or str(getattr(booking, 'occurrence_id', '')) != occ_id:
+        # Class-specific: must be a live booking for THIS class session.
+        if (not booking or str(getattr(booking, 'occurrence_id', '')) != occ_id
+                or getattr(booking, 'status', None) == 'CANCELLED'):
             return Response({'ok': False, 'reason': 'WRONG_CLASS', 'member_name': member_name,
                              'message': f'{member_name} is not booked for this class.'},
                             status=status.HTTP_200_OK)

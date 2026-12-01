@@ -532,8 +532,8 @@ class OrderViewSet(viewsets.ModelViewSet):
 
         # Filter options for multi-select dropdowns
         all_branches = [
-            {'id': str(b['id']), 'name': b['name']}
-            for b in Branch.objects.using(alias).values('id', 'name').order_by('name')
+            {'id': str(b['id']), 'name': b['name'], 'status': b['status']}
+            for b in Branch.objects.using(alias).filter(status='ACTIVE').values('id', 'name', 'status').order_by('name')
         ]
         all_programs = [
             {'id': str(p['id']), 'name': p['name'], 'category_name': p['category__name'] or ''}

@@ -907,3 +907,46 @@ class CoreCatalogAndHardeningTests(BaseRBACTestCase):
         with self.assertRaises(PermissionDenied) as ctx3:
             perm.has_permission(drf_request, ViewMissingSubmodule())
         self.assertIn('missing required submodule', str(ctx3.exception))
+
+    def test_member_identity_with_org_admin_role_uses_object_rbac(self):
+        from types import SimpleNamespace
+
+        from apps.tenant_core.permissions import TenantRBACPermission
+        from rest_framework.request import Request
+        from rest_framework.test import APIRequestFactory
+
+        self.admin_user.user_type = 'MEMBER'
+        self.admin_user.save(update_fields=['user_type'])
+
+        class ProtectedView:
+            action = 'partial_update'
+            required_module = 'core'
+            required_submodule = 'users'
+            required_permission = 'core.users.edit'
+
+        request = Request(APIRequestFactory().patch('/dummy/'))
+        request.user = self.admin_user
+        permission = TenantRBACPermission()
+        view = ProtectedView()
+
+        self.assertTrue(permission.has_permission(request, view))
+        self.assertTrue(permission.has_object_permission(request, view, SimpleNamespace()))
+
+    def test_member_without_org_admin_role_remains_self_scoped(self):
+        from apps.tenant_core.permissions import TenantRBACPermission
+        from rest_framework.exceptions import PermissionDenied
+        from rest_framework.request import Request
+        from rest_framework.test import APIRequestFactory
+
+        self.admin_user.user_type = 'MEMBER'
+        self.admin_user.save(update_fields=['user_type'])
+        self.admin_assignment.is_active = False
+        self.admin_assignment.status = 'INACTIVE'
+        self.admin_assignment.save(update_fields=['is_active', 'status'])
+
+        request = Request(APIRequestFactory().get('/dummy/'))
+        request.user = self.admin_user
+        permission = TenantRBACPermission()
+
+        with self.assertRaisesMessage(PermissionDenied, 'You do not have permission to access this record.'):
+            permission.has_object_permission(request, object(), object())

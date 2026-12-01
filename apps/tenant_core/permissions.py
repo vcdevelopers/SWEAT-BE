@@ -104,6 +104,35 @@ class TenantRBACPermission(permissions.BasePermission):
 
         return None
 
+    def _has_active_org_admin_role(self, user, request) -> bool:
+        organization_id = getattr(user, 'organization_id', None)
+        if not organization_id:
+            return False
+
+        from config.routers import get_tenant_db_alias
+        from apps.tenant_core.models_rbac import RoleAssignment
+
+        db = (
+            getattr(user, '_db_alias', None)
+            or getattr(request, '_tenant_db_alias', None)
+            or get_tenant_db_alias()
+        )
+        if not db:
+            return False
+
+        return RoleAssignment.objects.using(db).filter(
+            user_id=user.id,
+            organization_id=organization_id,
+            role__organization_id=organization_id,
+            role__code='ORG_ADMIN',
+            role__scope='ORG',
+            role__is_active=True,
+            is_active=True,
+            status='ACTIVE',
+            scope_type='ORGANIZATION',
+            branch__isnull=True,
+        ).exists()
+
     def has_permission(self, request, view):
         user = request.user
         if not user or not user.is_authenticated:
@@ -229,7 +258,8 @@ class TenantRBACPermission(permissions.BasePermission):
         user = request.user
         user_type = getattr(user, 'user_type', None) or getattr(user, 'role', '').upper()
         user_role = str(getattr(user, 'role', '')).lower()
-        if user_type in ('MEMBER', 'LEAD') or user_role in ('member', 'lead'):
+        has_member_identity = user_type in ('MEMBER', 'LEAD') or user_role in ('member', 'lead')
+        if has_member_identity and not self._has_active_org_admin_role(user, request):
             # SEC-01/SEC-02 FIX: Object-level access for MEMBER/LEAD is strictly self-owned.
             # The wildcard SAFE_METHODS fallback has been removed — it allowed any authenticated
             # member to read any object in the tenant by issuing a GET request.

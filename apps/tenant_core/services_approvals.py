@@ -500,9 +500,9 @@ class AdminApprovalService:
         if is_active_now:
             freeze.status = 'ACTIVE'
             membership.status = 'FROZEN'
-            if membership.user_profile:
-                membership.user_profile.member_status = 'FROZEN'
-                membership.user_profile.save(using=alias, update_fields=['member_status', 'updated_at'])
+            # Do NOT write 'FROZEN' onto user_profile.member_status (account-level: ACTIVE/INACTIVE
+            # only). A freeze is enforced via membership.status + the MembershipFreeze window check
+            # at booking time. Writing it here left members unable to book after the freeze ended.
         else:
             freeze.status = 'SCHEDULED'
 

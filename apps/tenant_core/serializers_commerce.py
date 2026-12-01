@@ -155,6 +155,11 @@ class OrderSerializer(serializers.ModelSerializer):
     branch_name = serializers.ReadOnlyField(source='branch.name')
     member_name = serializers.SerializerMethodField()
     lead_name = serializers.SerializerMethodField()
+    customer_phone = serializers.SerializerMethodField()
+    customer_email = serializers.SerializerMethodField()
+    member_number = serializers.SerializerMethodField()
+    program_name = serializers.SerializerMethodField()
+    sold_by_name = serializers.SerializerMethodField()
     paid_amount = serializers.SerializerMethodField()
     outstanding_balance = serializers.SerializerMethodField()
     item_summary = serializers.SerializerMethodField()
@@ -164,12 +169,13 @@ class OrderSerializer(serializers.ModelSerializer):
         model = Order
         fields = [
             'id', 'order_number', 'lead', 'lead_name', 'user_profile',
-            'member_name', 'branch', 'branch_name', 'sold_by_user',
+            'member_name', 'customer_phone', 'customer_email', 'member_number',
+            'branch', 'branch_name', 'sold_by_user', 'sold_by_name',
             'order_type', 'status', 'fulfillment_status', 'fulfilled_at',
             'fulfilled_by_user', 'fulfilled_by_name',
             'subtotal', 'discount_amount',
             'reward_amount', 'tax_amount', 'total_amount', 'currency',
-            'paid_amount', 'outstanding_balance', 'item_summary',
+            'paid_amount', 'outstanding_balance', 'item_summary', 'program_name',
             'source', 'notes', 'items', 'payments', 'invoices',
             'created_at', 'updated_at',
         ]
@@ -192,6 +198,38 @@ class OrderSerializer(serializers.ModelSerializer):
             return f"{obj.lead.first_name or ''} {obj.lead.last_name or ''}".strip()
         return ''
 
+    def get_customer_phone(self, obj):
+        if obj.user_profile and obj.user_profile.user and obj.user_profile.user.phone:
+            return obj.user_profile.user.phone
+        if obj.lead and obj.lead.phone_normalized:
+            return obj.lead.phone_normalized
+        return ''
+
+    def get_customer_email(self, obj):
+        if obj.user_profile and obj.user_profile.user and obj.user_profile.user.email:
+            return obj.user_profile.user.email
+        if obj.lead and obj.lead.email_normalized:
+            return obj.lead.email_normalized
+        return ''
+
+    def get_member_number(self, obj):
+        if obj.user_profile and obj.user_profile.member_number:
+            return obj.user_profile.member_number
+        return ''
+
+    def get_program_name(self, obj):
+        items = list(obj.items.all())
+        for item in items:
+            if item.package and item.package.program and item.package.program.name:
+                return item.package.program.name
+        return ''
+
+    def get_sold_by_name(self, obj):
+        if obj.sold_by_user:
+            full_name = f"{obj.sold_by_user.first_name or ''} {obj.sold_by_user.last_name or ''}".strip()
+            return obj.sold_by_user.display_name or full_name or obj.sold_by_user.email or ''
+        return ''
+
     def get_paid_amount(self, obj):
         from decimal import Decimal
         successful_txns = [p for p in obj.payments.all() if p.status == 'SUCCESS']
@@ -206,12 +244,13 @@ class OrderSerializer(serializers.ModelSerializer):
         return str(max(Decimal('0.00'), total_amount - total_paid))
 
     def get_item_summary(self, obj):
-        first_item = obj.items.first()
-        if first_item:
+        items = list(obj.items.all())
+        if items:
+            first_item = items[0]
             name = first_item.item_name_snapshot
             if not name and first_item.package:
                 name = first_item.package.name
-            count = obj.items.count()
+            count = len(items)
             if count > 1:
                 return f"{name} (+{count - 1} more)"
             return name or 'Membership Package'

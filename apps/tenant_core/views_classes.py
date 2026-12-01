@@ -1380,12 +1380,26 @@ class ClassOccurrenceViewSet(viewsets.ModelViewSet):
                 raw_import_data__date=occ_date_str,
                 status='ACTIVE'
             ))
+            def _wod_ctype(_t):
+                _u = (_t or '').upper()
+                if 'DTP' in _u: return 'DTP'
+                if 'FOUNDATION' in _u: return 'FOUNDATION'
+                if 'STRETCH' in _u: return 'STRETCH'
+                if 'ATHLETIC' in _u: return 'ATHLETIC'
+                if 'TOTAL' in _u: return 'TOTAL'
+                return ''
+            occ_type = _wod_ctype(template_name)
             for itm in matching_items:
-                raw_cat = str(itm.raw_import_data.get('category_code', '')).upper()
-                raw_sheet = str(itm.raw_import_data.get('sheet', '')).upper()
-                name_upper = itm.movement_name.upper()
-                
-                if (category_code and category_code in raw_cat) or                    ('STRETCH' in category_code and ('STRETCH' in raw_sheet or 'STRETCH' in name_upper)) or                    ('TOTAL' in category_code and 'PILATES' in category_code and ('SWEAT TOTAL' in raw_sheet or 'PILATES TOTAL' in name_upper or 'SWEAT TOTAL' in name_upper)) or                    ('ATHLETIC' in category_code and ('ATHLETIC' in raw_sheet or 'ATHLETIC' in name_upper)) or                    ('BOOTCAMP' in category_code and ('BOOTCAMP' in raw_sheet or 'BOOTCAMP' in name_upper or raw_sheet == '01. TOTAL')):
+                _rd = itm.raw_import_data or {}
+                raw_cat = str(_rd.get('category_code', '')).upper()
+                if category_code and category_code not in raw_cat:
+                    continue
+                item_type = _wod_ctype(_rd.get('class_type') or _rd.get('sheet') or itm.movement_name)
+                if occ_type:
+                    if item_type == occ_type:
+                        workout_item = itm
+                        break
+                else:
                     workout_item = itm
                     break
 

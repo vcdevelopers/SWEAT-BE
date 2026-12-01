@@ -519,3 +519,15 @@ class Layer2Phase6CommerceTestCase(APITestCase):
         self.assertEqual(res_rev_xlsx.status_code, status.HTTP_200_OK)
         self.assertIn('spreadsheetml.sheet', res_rev_xlsx['Content-Type'])
         self.assertTrue(res_rev_xlsx.content.startswith(b'PK'))
+
+        # Verify unified KPI drill-down and Excel export for all 6 KPIs
+        for kpi_key in ('gross_inflow', 'refunded', 'net_cash_flow', 'cash_inflow', 'online_inflow', 'outstanding_dues'):
+            res_kpi = self.client.get('/api/v1/tenant/orders/kpi-drilldown/', {'kpi': kpi_key})
+            self.assertEqual(res_kpi.status_code, status.HTTP_200_OK)
+            self.assertEqual(res_kpi.data['kpi'], kpi_key)
+            res_kpi_xlsx = self.client.get('/api/v1/tenant/orders/export-kpi-excel/', {'kpi': kpi_key})
+            self.assertEqual(res_kpi_xlsx.status_code, status.HTTP_200_OK)
+            self.assertTrue(res_kpi_xlsx.content.startswith(b'PK'))
+
+        res_bad_kpi = self.client.get('/api/v1/tenant/orders/kpi-drilldown/', {'kpi': 'unknown_kpi'})
+        self.assertEqual(res_bad_kpi.status_code, status.HTTP_400_BAD_REQUEST)

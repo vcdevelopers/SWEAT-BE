@@ -374,3 +374,97 @@ def export_revenue_summary_to_excel(summary: Dict[str, Any], outstanding_orders:
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+def export_kpi_drilldown_to_excel(meta: Dict[str, str], rows: List[Dict[str, Any]]) -> bytes:
+    """Generate a styled .xlsx workbook for any normalized KPI drill-down dataset."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    sheet_title = (meta.get("label") or "KPI Drilldown")[:31].replace("/", "-")
+    ws.title = sheet_title
+
+    amount_label = meta.get("amount_label") or "Amount"
+    headers = [
+        "Reference #",
+        "Order #",
+        "Date (IST)",
+        "Customer Name",
+        "Customer Type",
+        "Member ID",
+        "Phone",
+        "Email",
+        "Branch",
+        "Program",
+        "Package / Items",
+        "Salesperson",
+        "Mode / Category",
+        "Status",
+        "Order Total (INR)",
+        "Paid Amount (INR)",
+        f"{amount_label} (INR)",
+    ]
+    _style_header_row(ws, headers, row_idx=1)
+
+    row_idx = 2
+    sum_order_total = 0.0
+    sum_paid = 0.0
+    sum_primary = 0.0
+
+    for r in rows:
+        dt_str = r.get("date") or ""
+        try:
+            if dt_str:
+                dt_str = _fmt_ist(datetime.fromisoformat(dt_str))
+        except Exception:
+            pass
+
+        order_total = _to_float(r.get("order_total"))
+        paid_amt = _to_float(r.get("paid_amount"))
+        primary_amt = _to_float(r.get("amount"))
+
+        values = [
+            r.get("reference_number", ""),
+            r.get("order_number", ""),
+            dt_str,
+            r.get("customer_name", ""),
+            r.get("customer_type", ""),
+            r.get("member_number", ""),
+            r.get("customer_phone", ""),
+            r.get("customer_email", ""),
+            r.get("branch_name", ""),
+            r.get("program_name", ""),
+            r.get("item_summary", ""),
+            r.get("sold_by_name", ""),
+            r.get("payment_mode", ""),
+            r.get("status", ""),
+            order_total,
+            paid_amt,
+            primary_amt,
+        ]
+        for col_idx, val in enumerate(values, start=1):
+            cell = ws.cell(row=row_idx, column=col_idx, value=val)
+            cell.font = _BODY_FONT
+            cell.border = _THIN_BORDER
+            if col_idx >= 15:
+                cell.number_format = _INR_FORMAT
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+        sum_order_total += order_total
+        sum_paid += paid_amt
+        sum_primary += primary_amt
+        row_idx += 1
+
+    ws.cell(row=row_idx, column=1, value="TOTAL").font = _BOLD_FONT
+    for col_idx in range(1, 18):
+        cell = ws.cell(row=row_idx, column=col_idx)
+        cell.fill = _TOTAL_FILL
+        cell.border = _THIN_BORDER
+    for col_idx, total_val in [(15, sum_order_total), (16, sum_paid), (17, sum_primary)]:
+        c = ws.cell(row=row_idx, column=col_idx, value=total_val)
+        c.font = _BOLD_FONT
+        c.number_format = _INR_FORMAT
+        c.alignment = Alignment(horizontal="right", vertical="center")
+
+    _auto_fit_columns(ws)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()

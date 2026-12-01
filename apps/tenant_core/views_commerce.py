@@ -650,6 +650,53 @@ class OrderViewSet(viewsets.ModelViewSet):
         response['Content-Disposition'] = 'attachment; filename="revenue_analytics.xlsx"'
         return response
 
+    @action(detail=False, methods=['get'], url_path='kpi-drilldown')
+    def kpi_drilldown(self, request):
+        from .services_commerce_kpi import extract_kpi_filters, get_kpi_drilldown_page
+
+        alias = _get_db(request)
+        kpi = (request.query_params.get('kpi') or '').strip()
+        try:
+            page = int(request.query_params.get('page', 1))
+            page_size = int(request.query_params.get('page_size', 25))
+        except (TypeError, ValueError):
+            return Response({'error': 'Invalid pagination parameters.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        filters = extract_kpi_filters(request)
+        try:
+            payload = get_kpi_drilldown_page(
+                kpi=kpi,
+                alias=alias,
+                filters=filters,
+                page=page,
+                page_size=page_size,
+            )
+            return Response(payload, status=status.HTTP_200_OK)
+        except ValidationError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=False, methods=['get'], url_path='export-kpi-excel')
+    def export_kpi_excel(self, request):
+        from django.http import HttpResponse
+        from .services_commerce_kpi import extract_kpi_filters, get_kpi_drilldown_all_rows
+        from .services_commerce_export import export_kpi_drilldown_to_excel
+
+        alias = _get_db(request)
+        kpi = (request.query_params.get('kpi') or '').strip()
+        filters = extract_kpi_filters(request)
+        try:
+            meta, rows = get_kpi_drilldown_all_rows(kpi=kpi, alias=alias, filters=filters)
+        except ValidationError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        xlsx_bytes = export_kpi_drilldown_to_excel(meta, rows)
+        response = HttpResponse(
+            xlsx_bytes,
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        response['Content-Disposition'] = f'attachment; filename="sweat_{kpi}.xlsx"'
+        return response
+
     @action(detail=True, methods=['post'], url_path='record-payment')
     def record_payment(self, request, pk=None):
         alias = _get_db(request)

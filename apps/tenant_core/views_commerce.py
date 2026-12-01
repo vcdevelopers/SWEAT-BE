@@ -134,10 +134,13 @@ class OrderViewSet(viewsets.ModelViewSet):
             term = search_param.strip()
             qs = qs.filter(
                 Q(order_number__icontains=term) |
+                Q(user_profile__member_number__icontains=term) |
                 Q(user_profile__first_name_snapshot__icontains=term) |
                 Q(user_profile__last_name_snapshot__icontains=term) |
+                Q(user_profile__user__phone__icontains=term) |
                 Q(lead__first_name__icontains=term) |
-                Q(lead__last_name__icontains=term)
+                Q(lead__last_name__icontains=term) |
+                Q(lead__phone_normalized__icontains=term)
             )
 
         order_type_param = self.request.query_params.get('order_type')
@@ -150,7 +153,11 @@ class OrderViewSet(viewsets.ModelViewSet):
         if has_join_filter:
             qs = qs.distinct()
 
-        return qs.select_related('branch', 'user_profile', 'lead').prefetch_related('items', 'payments', 'invoices').order_by('-created_at')
+        return (
+            qs.select_related('branch', 'user_profile', 'user_profile__user', 'lead', 'sold_by_user')
+            .prefetch_related('items', 'items__package', 'items__package__program', 'payments', 'invoices')
+            .order_by('-created_at')
+        )
 
     @action(detail=True, methods=['post'], url_path='fulfill')
     def fulfill(self, request, pk=None):
@@ -613,6 +620,35 @@ class OrderViewSet(viewsets.ModelViewSet):
                 'trainers': all_trainers,
             },
         })
+
+    @action(detail=False, methods=['get'], url_path='export-outstanding-excel')
+    def export_outstanding_excel(self, request):
+        from django.http import HttpResponse
+        from .services_commerce_export import export_outstanding_dues_to_excel
+
+        qs = self.get_queryset().filter(status__in=['PENDING_PAYMENT', 'PARTIALLY_PAID'])
+        xlsx_bytes = export_outstanding_dues_to_excel(qs)
+        response = HttpResponse(
+            xlsx_bytes,
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        response['Content-Disposition'] = 'attachment; filename="outstanding_dues.xlsx"'
+        return response
+
+    @action(detail=False, methods=['get'], url_path='export-revenue-excel')
+    def export_revenue_excel(self, request):
+        from django.http import HttpResponse
+        from .services_commerce_export import export_revenue_summary_to_excel
+
+        summary_data = self.summary(request).data
+        outstanding_qs = self.get_queryset().filter(status__in=['PENDING_PAYMENT', 'PARTIALLY_PAID'])
+        xlsx_bytes = export_revenue_summary_to_excel(summary_data, outstanding_qs)
+        response = HttpResponse(
+            xlsx_bytes,
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        response['Content-Disposition'] = 'attachment; filename="revenue_analytics.xlsx"'
+        return response
 
     @action(detail=True, methods=['post'], url_path='record-payment')
     def record_payment(self, request, pk=None):

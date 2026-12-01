@@ -134,10 +134,13 @@ class OrderViewSet(viewsets.ModelViewSet):
             term = search_param.strip()
             qs = qs.filter(
                 Q(order_number__icontains=term) |
+                Q(user_profile__member_number__icontains=term) |
                 Q(user_profile__first_name_snapshot__icontains=term) |
                 Q(user_profile__last_name_snapshot__icontains=term) |
+                Q(user_profile__user__phone__icontains=term) |
                 Q(lead__first_name__icontains=term) |
-                Q(lead__last_name__icontains=term)
+                Q(lead__last_name__icontains=term) |
+                Q(lead__phone_normalized__icontains=term)
             )
 
         order_type_param = self.request.query_params.get('order_type')
@@ -150,7 +153,11 @@ class OrderViewSet(viewsets.ModelViewSet):
         if has_join_filter:
             qs = qs.distinct()
 
-        return qs.select_related('branch', 'user_profile', 'lead').prefetch_related('items', 'payments', 'invoices').order_by('-created_at')
+        return (
+            qs.select_related('branch', 'user_profile', 'user_profile__user', 'lead', 'sold_by_user')
+            .prefetch_related('items', 'items__package', 'items__package__program', 'payments', 'invoices')
+            .order_by('-created_at')
+        )
 
     @action(detail=True, methods=['post'], url_path='fulfill')
     def fulfill(self, request, pk=None):
@@ -613,6 +620,82 @@ class OrderViewSet(viewsets.ModelViewSet):
                 'trainers': all_trainers,
             },
         })
+
+    @action(detail=False, methods=['get'], url_path='export-outstanding-excel')
+    def export_outstanding_excel(self, request):
+        from django.http import HttpResponse
+        from .services_commerce_export import export_outstanding_dues_to_excel
+
+        qs = self.get_queryset().filter(status__in=['PENDING_PAYMENT', 'PARTIALLY_PAID'])
+        xlsx_bytes = export_outstanding_dues_to_excel(qs)
+        response = HttpResponse(
+            xlsx_bytes,
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        response['Content-Disposition'] = 'attachment; filename="outstanding_dues.xlsx"'
+        return response
+
+    @action(detail=False, methods=['get'], url_path='export-revenue-excel')
+    def export_revenue_excel(self, request):
+        from django.http import HttpResponse
+        from .services_commerce_export import export_revenue_summary_to_excel
+
+        summary_data = self.summary(request).data
+        outstanding_qs = self.get_queryset().filter(status__in=['PENDING_PAYMENT', 'PARTIALLY_PAID'])
+        xlsx_bytes = export_revenue_summary_to_excel(summary_data, outstanding_qs)
+        response = HttpResponse(
+            xlsx_bytes,
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        response['Content-Disposition'] = 'attachment; filename="revenue_analytics.xlsx"'
+        return response
+
+    @action(detail=False, methods=['get'], url_path='kpi-drilldown')
+    def kpi_drilldown(self, request):
+        from .services_commerce_kpi import extract_kpi_filters, get_kpi_drilldown_page
+
+        alias = _get_db(request)
+        kpi = (request.query_params.get('kpi') or '').strip()
+        try:
+            page = int(request.query_params.get('page', 1))
+            page_size = int(request.query_params.get('page_size', 25))
+        except (TypeError, ValueError):
+            return Response({'error': 'Invalid pagination parameters.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        filters = extract_kpi_filters(request)
+        try:
+            payload = get_kpi_drilldown_page(
+                kpi=kpi,
+                alias=alias,
+                filters=filters,
+                page=page,
+                page_size=page_size,
+            )
+            return Response(payload, status=status.HTTP_200_OK)
+        except ValidationError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=False, methods=['get'], url_path='export-kpi-excel')
+    def export_kpi_excel(self, request):
+        from django.http import HttpResponse
+        from .services_commerce_kpi import extract_kpi_filters, get_kpi_drilldown_all_rows
+        from .services_commerce_export import export_kpi_drilldown_to_excel
+
+        alias = _get_db(request)
+        kpi = (request.query_params.get('kpi') or '').strip()
+        filters = extract_kpi_filters(request)
+        try:
+            meta, rows = get_kpi_drilldown_all_rows(kpi=kpi, alias=alias, filters=filters)
+        except ValidationError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        xlsx_bytes = export_kpi_drilldown_to_excel(meta, rows)
+        response = HttpResponse(
+            xlsx_bytes,
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        response['Content-Disposition'] = f'attachment; filename="sweat_{kpi}.xlsx"'
+        return response
 
     @action(detail=True, methods=['post'], url_path='record-payment')
     def record_payment(self, request, pk=None):

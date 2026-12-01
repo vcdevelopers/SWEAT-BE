@@ -509,6 +509,7 @@ class TransformationPipeline:
         the same way.
         """
         from .services_body_scan import (
+            BodyScanError,
             assess_capture_quality, get_scan_client, point_at, resolve_joint_index, midpoint,
         )
 
@@ -518,7 +519,12 @@ class TransformationPipeline:
                 'No pose provider is configured, so the rendered image cannot be verified. '
                 'The preview is refused rather than shown unverified.'
             )
-        response = client.analyse_image(image_bytes, content_type='image/jpeg')
+        try:
+            response = client.analyse_image(image_bytes, content_type='image/jpeg')
+        except BodyScanError as exc:
+            raise TransformationError(f'Pose detection failed: {exc}') from exc
+        except Exception as exc:
+            raise TransformationError(f'Unexpected error during pose detection: {exc}') from exc
         quality = assess_capture_quality(response)
         if not quality.get('usable'):
             return {'usable': False, 'reason': quality.get('reason'), 'joints': {}}

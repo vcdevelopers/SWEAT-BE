@@ -458,3 +458,76 @@ class Layer2Phase6CommerceTestCase(APITestCase):
         res_refund = self.client.post(url_refund, data_refund, format='json')
         self.assertEqual(res_refund.status_code, status.HTTP_201_CREATED)
         self.assertEqual(res_refund.data.get('status'), 'SUCCESS')
+
+    def test_outstanding_orders_drilldown_fields_and_search(self):
+        """Test OUTSTANDING orders drill-down returns customer contact fields, program, and supports member_number search."""
+        self.member_user.phone = '+919876543210'
+        self.member_user.save(using='tenant_test', update_fields=['phone'])
+
+        refresh = _build_tenant_token(
+            user=self.admin_user,
+            tenant=self.tenant,
+            db_alias='tenant_test',
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {refresh.access_token}')
+
+        items_data = [
+            {
+                'item_type': 'PACKAGE',
+                'package_id': str(self.package.id),
+                'item_name_snapshot': self.package.name,
+                'quantity': Decimal('1.00'),
+                'unit_price': Decimal('5000.00'),
+                'discount_amount': Decimal('0.00'),
+                'tax_percent': Decimal('0.000'),
+            }
+        ]
+        order = CommerceService.create_order(
+            branch=self.branch,
+            user_profile=self.member_profile,
+            sold_by=self.admin_user,
+            items_data=items_data,
+            db_alias='tenant_test',
+        )
+        CommerceService.record_payment(
+            order_id=str(order.id),
+            amount=Decimal('1500.00'),
+            provider='CASH',
+            actor=self.admin_user,
+            db_alias='tenant_test',
+        )
+
+        res = self.client.get('/api/v1/tenant/orders/', {'status': 'OUTSTANDING', 'search': 'MEM-2001'})
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        results = res.data.get('results', res.data)
+        self.assertEqual(len(results), 1)
+        row = results[0]
+        self.assertEqual(row['member_name'], 'Alex Morgan')
+        self.assertEqual(row['customer_phone'], '+919876543210')
+        self.assertEqual(row['member_number'], 'MEM-2001')
+        self.assertEqual(row['program_name'], self.program.name)
+        self.assertEqual(Decimal(row['paid_amount']), Decimal('1500.00'))
+        self.assertEqual(Decimal(row['outstanding_balance']), Decimal('3500.00'))
+
+        # Verify Excel exports return valid .xlsx workbooks
+        res_out_xlsx = self.client.get('/api/v1/tenant/orders/export-outstanding-excel/')
+        self.assertEqual(res_out_xlsx.status_code, status.HTTP_200_OK)
+        self.assertIn('spreadsheetml.sheet', res_out_xlsx['Content-Type'])
+        self.assertTrue(res_out_xlsx.content.startswith(b'PK'))
+
+        res_rev_xlsx = self.client.get('/api/v1/tenant/orders/export-revenue-excel/')
+        self.assertEqual(res_rev_xlsx.status_code, status.HTTP_200_OK)
+        self.assertIn('spreadsheetml.sheet', res_rev_xlsx['Content-Type'])
+        self.assertTrue(res_rev_xlsx.content.startswith(b'PK'))
+
+        # Verify unified KPI drill-down and Excel export for all 6 KPIs
+        for kpi_key in ('gross_inflow', 'refunded', 'net_cash_flow', 'cash_inflow', 'online_inflow', 'outstanding_dues'):
+            res_kpi = self.client.get('/api/v1/tenant/orders/kpi-drilldown/', {'kpi': kpi_key})
+            self.assertEqual(res_kpi.status_code, status.HTTP_200_OK)
+            self.assertEqual(res_kpi.data['kpi'], kpi_key)
+            res_kpi_xlsx = self.client.get('/api/v1/tenant/orders/export-kpi-excel/', {'kpi': kpi_key})
+            self.assertEqual(res_kpi_xlsx.status_code, status.HTTP_200_OK)
+            self.assertTrue(res_kpi_xlsx.content.startswith(b'PK'))
+
+        res_bad_kpi = self.client.get('/api/v1/tenant/orders/kpi-drilldown/', {'kpi': 'unknown_kpi'})
+        self.assertEqual(res_bad_kpi.status_code, status.HTTP_400_BAD_REQUEST)

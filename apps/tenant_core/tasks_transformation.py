@@ -80,7 +80,13 @@ def run_assessment_transformation(
                 assessment.save(using=alias, update_fields=[
                     'transformation_status', 'transformation_payload', 'updated_at'])
                 return {'status': 'FAILED', 'error': str(exc)}
-
+            except Exception as exc:  # noqa: BLE001 — record, never swallow
+                logger.exception("Transformation pipeline crashed for assessment %s", assessment_id)
+                assessment.transformation_status = 'FAILED'
+                assessment.transformation_payload = {'error': f"Internal error during transformation: {exc}"}
+                assessment.save(using=alias, update_fields=[
+                    'transformation_status', 'transformation_payload', 'updated_at'])
+                return {'status': 'FAILED', 'error': str(exc)}
             accepted = result.get('accepted_count', 0)
             if accepted == 0:
                 assessment.transformation_status = 'FAILED'

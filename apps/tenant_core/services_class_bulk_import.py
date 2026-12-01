@@ -40,6 +40,7 @@ _HEADER_ORDER = [
     ('date', 'date'),
     ('start', 'start'), ('end', 'end'),
     ('capacity', 'capacity'), ('cap', 'capacity'),
+    ('trial capacity', 'trial_capacity'), ('trial cap', 'trial_capacity'), ('trials', 'trial_capacity'),
 ]
 
 _TIME_RE = re.compile(r'^\s*(\d{1,2})[:.\-](\d{2})\s*(am|pm)?\s*$', re.IGNORECASE)
@@ -196,6 +197,13 @@ class ClassScheduleBulkImportService:
                 cap = int(float(r['capacity'])) if str(r.get('capacity')).strip() else (tmpl.default_capacity if tmpl else None)
             except (ValueError, TypeError):
                 cap = tmpl.default_capacity if tmpl else None
+            # trial capacity (optional column; defaults to the template's configured
+            # trial allowance so trials are enabled by default when the template allows them)
+            try:
+                _tc_raw = str(r.get('trial_capacity') or '').strip()
+                tcap = int(float(_tc_raw)) if _tc_raw else (tmpl.default_trial_capacity if tmpl else 0)
+            except (ValueError, TypeError):
+                tcap = tmpl.default_trial_capacity if tmpl else 0
             start_utc = end_utc = None
             if dt and st is not None and et is not None:
                 start_utc = datetime.datetime(dt.year, dt.month, dt.day, st // 60, st % 60, tzinfo=UTC) - IST_OFFSET
@@ -205,7 +213,7 @@ class ClassScheduleBulkImportService:
                 'ok': not errs,
                 'errors': errs,
                 'branch': br, 'template': tmpl, 'trainer': tp,
-                'date': dt, 'start_utc': start_utc, 'end_utc': end_utc, 'capacity': cap,
+                'date': dt, 'start_utc': start_utc, 'end_utc': end_utc, 'capacity': cap, 'trial_capacity': tcap,
                 'trainer_requested': trainer_requested,
                 'trainer_unresolved': trainer_requested and tp is None,
                 # display
@@ -235,6 +243,7 @@ class ClassScheduleBulkImportService:
                 occurrence_date=r['date'], start_at=r['start_utc'], end_at=r['end_utc'],
                 delivery_mode='OFFLINE',
                 capacity=int(r['capacity']) if r['capacity'] else r['template'].default_capacity,
+                trial_capacity=r.get('trial_capacity') if r.get('trial_capacity') is not None else (r['template'].default_trial_capacity or 0),
                 status='SCHEDULED', is_manual=True,
             )
             res['created'] += 1

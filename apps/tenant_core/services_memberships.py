@@ -298,6 +298,71 @@ class MembershipLifecycleService:
             return membership
 
     @classmethod
+    def _active_session_balance(cls, membership: Membership, alias: str):
+        """(has_unlimited, remaining_units) across the membership's ACTIVE entitlements."""
+        ents = list(
+            MembershipEntitlement.objects.using(alias).filter(
+                membership=membership, status='ACTIVE'
+            )
+        )
+        has_unlimited = any(getattr(e, 'is_unlimited', False) for e in ents)
+        remaining = sum(
+            (e.remaining_units or Decimal('0.00'))
+            for e in ents
+            if not getattr(e, 'is_unlimited', False)
+        )
+        return has_unlimited, remaining
+
+    @classmethod
+    def _expire_if_depleted(cls, membership: Membership, alias: str, actor: Optional[TenantUser] = None):
+        """Flip an ACTIVE membership to EXPIRED once every bookable session is used up,
+        so it stops showing as active while calendar days still remain. No-op for
+        unlimited memberships or while any session remains."""
+        if membership.status != 'ACTIVE':
+            return
+        has_unlimited, remaining = cls._active_session_balance(membership, alias)
+        if has_unlimited or remaining > Decimal('0.00'):
+            return
+        prev = membership.status
+        membership.status = 'EXPIRED'
+        membership.save(using=alias, update_fields=['status', 'updated_at'])
+        MembershipStatusHistory.objects.using(alias).create(
+            membership=membership,
+            from_status=prev,
+            to_status='EXPIRED',
+            reason_code='SESSIONS_EXHAUSTED',
+            reason_text='All bookable sessions consumed; membership auto-expired.',
+            changed_by_user=actor,
+        )
+
+    @classmethod
+    def _reactivate_if_restored(cls, membership: Membership, alias: str, actor: Optional[TenantUser] = None):
+        """Undo an automatic SESSIONS_EXHAUSTED expiry when sessions come back (booking
+        cancelled, or staff re-grant) and the membership is still within its date window."""
+        if membership.status != 'EXPIRED':
+            return
+        last = MembershipStatusHistory.objects.using(alias).filter(
+            membership=membership
+        ).order_by('-created_at').first()
+        if not last or last.to_status != 'EXPIRED' or last.reason_code != 'SESSIONS_EXHAUSTED':
+            return
+        if membership.end_date and membership.end_date < date.today():
+            return
+        has_unlimited, remaining = cls._active_session_balance(membership, alias)
+        if not has_unlimited and remaining <= Decimal('0.00'):
+            return
+        membership.status = 'ACTIVE'
+        membership.save(using=alias, update_fields=['status', 'updated_at'])
+        MembershipStatusHistory.objects.using(alias).create(
+            membership=membership,
+            from_status='EXPIRED',
+            to_status='ACTIVE',
+            reason_code='SESSIONS_RESTORED',
+            reason_text='Sessions restored; membership reactivated.',
+            changed_by_user=actor,
+        )
+
+    @classmethod
     def consume_entitlement(
         cls,
         membership: Membership,
@@ -374,6 +439,8 @@ class MembershipLifecycleService:
                 created_by_user=created_by_user,
             )
 
+            cls._expire_if_depleted(membership, alias, actor=created_by_user)
+
             return ledger
 
     @classmethod
@@ -422,6 +489,8 @@ class MembershipLifecycleService:
                 balance_after=balance_after,
                 created_by_user=created_by_user,
             )
+
+            cls._reactivate_if_restored(membership, alias, actor=created_by_user)
 
             return ledger
 
@@ -1715,6 +1784,8 @@ class MembershipLifecycleService:
                 balance_after=balance_after,
                 created_by_user=actor_user,
             )
+            if units_delta > Decimal('0.00'):
+                cls._reactivate_if_restored(membership, alias, actor=actor_user)
             return ledger
 
     @classmethod

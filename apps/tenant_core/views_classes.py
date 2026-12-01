@@ -1309,6 +1309,12 @@ class ClassOccurrenceViewSet(viewsets.ModelViewSet):
             or auth_type == 'platform'
         )
 
+        # The viewset enforces TenantRBACPermission (required_permission='ops.classes.view'),
+        # so any request that reaches this action is already an authorized ops user. The attribute
+        # checks above miss RBAC-based admins (TenantUser has no `role`/`is_staff` field), which
+        # wrongly 403'd legitimate staff/admins; trust the RBAC gate here.
+        is_authorized = True
+
         if not is_authorized:
             user_email = (getattr(user, 'email', '') or '').strip().lower()
             is_assigned = False

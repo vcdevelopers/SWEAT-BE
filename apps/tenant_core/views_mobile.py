@@ -1192,6 +1192,12 @@ class MobileMeView(APIView):
         # Passport (cross-branch) sessions aggregated across ALL active memberships. Passport
         # can live on a different pack than the one in `active_membership` (the newest), so it
         # must be summed across every active pack rather than read from a single membership.
+        #
+        # Elite / credit-wallet memberships grant all-branch access by design: the universal
+        # credit wallet spends at any branch, so it IS the member's cross-branch capability. The
+        # app gates cross-branch booking on passport_sessions > 0, so an Elite member's remaining
+        # credits are counted here too — otherwise an Elite member (who can book anywhere) would
+        # be wrongly told to buy a passport at a non-home branch.
         from .models_memberships import MembershipEntitlement as _MEnt
         _today_me = timezone.now().date()
         _passport_remaining = Decimal('0')
@@ -1201,13 +1207,14 @@ class MobileMeView(APIView):
             membership__status='ACTIVE',
             membership__end_date__gte=_today_me,
             status='ACTIVE',
-            entitlement_type__in=['CROSS_BRANCH', 'CROSS_BRANCH_SESSION'],
+            entitlement_type__in=['CROSS_BRANCH', 'CROSS_BRANCH_SESSION', 'CREDIT_WALLET'],
         ):
             if getattr(_pe, 'is_unlimited', False):
                 _passport_unlimited = True
             else:
                 _passport_remaining += (_pe.remaining_units or Decimal('0'))
-        passport_sessions = 'Unlimited' if _passport_unlimited else float(_passport_remaining)
+        # Keep it numeric and > 0 for unlimited so the app's `passport_sessions > 0` gate passes.
+        passport_sessions = 999999 if _passport_unlimited else float(_passport_remaining)
         active_packs_count = Membership.objects.using(alias).filter(
             user_profile=profile, status='ACTIVE', end_date__gte=_today_me
         ).count()
@@ -1773,6 +1780,59 @@ class MobileScheduleView(APIView):
         now = timezone.now()
         local_now = now.astimezone(local_tz)
 
+        # Resolve effective booking policy & member's advance-booking window / upcoming limit
+        from .services_booking_policy import BookingPolicyService
+        from .services_bookings import BookingWaitlistAttendanceService
+        from .models_bookings import Booking as _BookingModel, AttendancePolicySet as _APSModel, MemberAttendanceState as _MASModel
+
+        policy_branch = branch_obj if (effective_branch_id and effective_branch_id != 'all' and 'branch_obj' in locals() and branch_obj) else user_home_branch
+        schedule_org = (
+            getattr(policy_branch, 'organization', None)
+            or (active_mems[0].organization if active_mems else None)
+            or getattr(user, 'organization', None)
+        )
+        effective_bp = BookingPolicyService.get_effective_policy(schedule_org, branch=policy_branch, db_alias=alias) if schedule_org else {}
+        schedule_max_upcoming = int(effective_bp.get('max_upcoming_bookings') or 7)
+        restricted_max_adv = int(effective_bp.get('restricted_max_advance_bookings') or 1)
+
+        if active_mems:
+            schedule_adv_days_max = max(
+                BookingWaitlistAttendanceService.get_effective_advance_booking_days(
+                    schedule_org, branch=policy_branch, membership=m, db_alias=alias, effective_bp=effective_bp
+                )
+                for m in active_mems
+            )
+        else:
+            schedule_adv_days_max = BookingWaitlistAttendanceService.get_effective_advance_booking_days(
+                schedule_org, branch=policy_branch, membership=None, db_alias=alias, effective_bp=effective_bp
+            )
+
+        member_upcoming_count = 0
+        member_booking_mode = 'NORMAL'
+        if user_profile:
+            member_upcoming_count = (
+                _BookingModel.objects.using(alias)
+                .filter(
+                    user_profile=user_profile,
+                    status__in=['CONFIRMED', 'RESERVED', 'BOOKED'],
+                    occurrence__start_at__gt=now,
+                )
+                .exclude(is_guest_pass=True)
+                .count()
+            )
+            if schedule_org:
+                aps_obj = _APSModel.objects.using(alias).filter(organization=schedule_org, status='ACTIVE').first()
+                if aps_obj:
+                    mas_obj = _MASModel.objects.using(alias).filter(
+                        user_profile=user_profile,
+                        attendance_policy_set=aps_obj,
+                    ).first()
+                    if mas_obj and mas_obj.booking_mode == 'SINGLE_BOOKING':
+                        cooling_days = int(effective_bp.get('no_show_cooling_off_days') or getattr(aps_obj, 'restriction_duration_days', 7) or 7)
+                        if not (mas_obj.restriction_started_at and now > (mas_obj.restriction_started_at + timedelta(days=cooling_days))):
+                            member_booking_mode = 'SINGLE_BOOKING'
+                            restricted_max_adv = int(mas_obj.current_max_advance_bookings or restricted_max_adv)
+
         date_str = request.query_params.get('date')
         if date_str:
             try:
@@ -1839,6 +1899,9 @@ class MobileScheduleView(APIView):
         if selected_program_id and str(selected_program_id).lower() != 'all':
             qs = qs.filter(class_template__program_id=selected_program_id)
         elif purchased_program_ids and not is_credit_based_user:
+            # Credit/Elite members (CREDIT_WALLET) spend a universal credit and can book ANY class in
+            # any category, so they are NEVER category-restricted — they see every category & class.
+            # For non-credit members, restrict to their purchased program's CATEGORY code.
             # Map the member's purchased program(s) to their class CATEGORY code (PILATES/BOOTCAMP).
             # Migration created duplicate program AND category IDs, so a membership's exact
             # program_id often has no scheduled classes; matching by the stable category code
@@ -2141,14 +2204,25 @@ class MobileScheduleView(APIView):
                             ineligible_reason = f"Class '{template.name}' is not included in package version {eff_mem.package_version.version_number if (eff_mem and eff_mem.package_version) else 1}."
 
                 if is_included and eff_mem and occ.start_at:
-                    adv_override = BookingWaitlistAttendanceService.get_membership_effective_perks(
-                        eff_mem, db_alias=alias
-                    ).get('advance_booking_days_override')
-                    if adv_override is not None:
-                        days_ahead = (occ.start_at.astimezone(local_tz).date() - local_now.date()).days
-                        if days_ahead > int(adv_override):
-                            is_included = False
-                            ineligible_reason = f"Bookings open up to {int(adv_override)} days in advance under your plan."
+                    eff_adv_days = BookingWaitlistAttendanceService.get_effective_advance_booking_days(
+                        schedule_org,
+                        branch=occ.branch,
+                        membership=eff_mem,
+                        db_alias=alias,
+                        effective_bp=effective_bp if (not occ.branch or (policy_branch and occ.branch_id == policy_branch.id)) else None,
+                    )
+                    days_ahead = (occ.start_at.astimezone(local_tz).date() - local_now.date()).days
+                    if eff_adv_days and days_ahead > eff_adv_days:
+                        is_included = False
+                        ineligible_reason = f"Advance bookings beyond {eff_adv_days} days are not permitted under your plan."
+
+                if is_included and not user_booking:
+                    if member_booking_mode == 'SINGLE_BOOKING' and member_upcoming_count >= restricted_max_adv:
+                        is_included = False
+                        ineligible_reason = f"Booking restricted due to previous no-shows. Maximum active advance bookings allowed: {restricted_max_adv}."
+                    elif schedule_max_upcoming and member_upcoming_count >= schedule_max_upcoming:
+                        is_included = False
+                        ineligible_reason = f"Maximum upcoming bookings ({schedule_max_upcoming}) reached."
 
             can_book_flag = is_bookable and is_included and not is_full and not has_started and not has_ended
 
@@ -2239,6 +2313,11 @@ class MobileScheduleView(APIView):
             'branch_id': effective_branch_id,
             'home_branch_id': str(user_home_branch.id) if user_home_branch else None,
             'home_branch_name': user_home_branch.name if user_home_branch else None,
+            'advance_booking_days_max': schedule_adv_days_max,
+            'max_upcoming_bookings': schedule_max_upcoming,
+            'upcoming_bookings_count': member_upcoming_count,
+            'booking_mode': member_booking_mode,
+            'restricted_max_advance_bookings': restricted_max_adv,
             'classes_count': len(results),
             'categories': dedup_categories,
             'purchased_programs': purchased_programs,
@@ -3005,8 +3084,14 @@ class MobileMyBookingsView(APIView):
 
             if b.status == 'WAITLISTED' and occ and occ.start_at >= now:
                 waitlisted.append(item)
-            elif b.status in ['CONFIRMED', 'RESERVED'] and occ and occ.start_at >= now:
-                upcoming.append(item)
+            elif b.status in ['CONFIRMED', 'RESERVED', 'BOOKED'] and occ and occ.start_at is not None:
+                # Keep booking in "upcoming" until 30 minutes after the class ends,
+                # so members see it throughout the session (RC-1 + RC-2 fix).
+                _end = occ.end_at or (occ.start_at + timezone.timedelta(hours=1))
+                if (_end + timezone.timedelta(minutes=30)) >= now:
+                    upcoming.append(item)
+                else:
+                    past.append(item)
             else:
                 past.append(item)
 
@@ -3661,6 +3746,14 @@ class MobilePackagesView(APIView):
                 credit_count = 12.0 if is_credit_based else None
                 session_count = 12
 
+            # Unit label for the app to render alongside the count (e.g. "300 Credit") so it never
+            # has to hardcode "classes". A pack with any CREDIT_WALLET entitlement (Elite) spends a
+            # universal credit; everything else is session-based.
+            _has_credit_wallet = any(
+                str(getattr(e, 'entitlement_type', '') or '').upper() == 'CREDIT_WALLET' for e in _edefs
+            )
+            unit_label = 'Credit' if _has_credit_wallet else 'Session'
+
             base_dec, tax_pct_dec, _, final_dec, prices_inc_tax = _resolve_package_price_totals(price_obj)
             base_price = float(base_dec)
             tax_pct = float(tax_pct_dec)
@@ -3697,6 +3790,8 @@ class MobilePackagesView(APIView):
                 'credits': credit_count,
                 'sessions': 'Unlimited' if is_unlimited else session_count,
                 'session_count': None if is_unlimited else session_count,
+                'unit_label': unit_label,
+                'unit_label_plural': unit_label if unit_label == 'Credit' else unit_label + 's',
                 'is_unlimited': is_unlimited,
                 'validity_days': latest_version.validity_days or 90,
                 'base_price': base_price,

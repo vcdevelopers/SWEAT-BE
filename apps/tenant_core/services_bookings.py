@@ -369,6 +369,41 @@ class BookingWaitlistAttendanceService:
         return True, None
 
     @classmethod
+    def get_effective_advance_booking_days(
+        cls,
+        organization,
+        branch=None,
+        membership=None,
+        db_alias: Optional[str] = None,
+        effective_bp: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """
+        Single source of truth for the member's allowed advance booking window (in days):
+        Package perk `advance_booking_days_override` -> Effective Booking Policy `advance_booking_days_max` -> 14.
+        """
+        alias = db_alias or get_current_tenant_db_alias() or 'default'
+        if membership:
+            adv_override = cls.get_membership_effective_perks(membership, db_alias=alias).get('advance_booking_days_override')
+            if adv_override is not None:
+                try:
+                    parsed = int(adv_override)
+                    if parsed > 0:
+                        return parsed
+                except (TypeError, ValueError):
+                    pass
+
+        if effective_bp is None and organization is not None:
+            from .services_booking_policy import BookingPolicyService
+            effective_bp = BookingPolicyService.get_effective_policy(organization, branch=branch, db_alias=alias)
+
+        raw_max = (effective_bp or {}).get('advance_booking_days_max')
+        try:
+            parsed_max = int(raw_max) if raw_max is not None else 14
+            return parsed_max if parsed_max > 0 else 14
+        except (TypeError, ValueError):
+            return 14
+
+    @classmethod
     def _get_booking_consumed_units(
         cls,
         booking: Booking,
@@ -613,7 +648,7 @@ class BookingWaitlistAttendanceService:
             else:
                 active_advance = Booking.objects.using(alias).filter(
                     user_profile=user_profile,
-                    status__in=['CONFIRMED', 'RESERVED'],
+                    status__in=['CONFIRMED', 'RESERVED', 'BOOKED'],
                     occurrence__start_at__gt=now
                 ).count()
                 max_allowed = member_state.current_max_advance_bookings or int(effective_bp.get('restricted_max_advance_bookings', 1))
@@ -1322,7 +1357,7 @@ class BookingWaitlistAttendanceService:
                 if booking_type != 'GUEST':
                     upcoming_count = Booking.objects.using(alias).filter(
                         user_profile=user_profile,
-                        status__in=['CONFIRMED', 'RESERVED'],
+                        status__in=['CONFIRMED', 'RESERVED', 'BOOKED'],
                         occurrence__start_at__gt=now,
                     ).exclude(is_guest_pass=True).count()
                     if upcoming_count >= max_upcoming:
@@ -1361,12 +1396,31 @@ class BookingWaitlistAttendanceService:
                         raise ValidationError(f"Booking type '{booking_type}' is not permitted by current booking policy.")
 
                 # Check advance booking window limit dynamically from package perk override -> effective_bp -> 14 days
+                # using the branch's local timezone so midnight UTC differences never block valid advance dates.
                 target_mem_for_window = membership or (cls.resolve_member_booking_membership(user_profile, occurrence, db_alias=alias) if booking_type in ('MEMBER', 'GUEST') else None)
-                adv_override = cls.get_membership_effective_perks(target_mem_for_window, db_alias=alias).get('advance_booking_days_override') if target_mem_for_window else None
-                adv_days_max = adv_override or effective_bp.get('advance_booking_days_max') or 14
-                if adv_days_max and occurrence.occurrence_date:
-                    max_allowed_date = timezone.now().date() + timedelta(days=int(adv_days_max))
-                    if occurrence.occurrence_date > max_allowed_date:
+                adv_days_max = cls.get_effective_advance_booking_days(
+                    organization=organization,
+                    branch=branch,
+                    membership=target_mem_for_window,
+                    db_alias=alias,
+                    effective_bp=effective_bp,
+                )
+                tz_name = getattr(branch, 'timezone', None) or 'Asia/Kolkata'
+                try:
+                    import zoneinfo
+                    branch_tz = zoneinfo.ZoneInfo(tz_name)
+                except Exception:
+                    import pytz
+                    branch_tz = pytz.timezone(tz_name)
+                local_today = now.astimezone(branch_tz).date()
+                occ_local_date = (
+                    occurrence.start_at.astimezone(branch_tz).date()
+                    if occurrence.start_at
+                    else occurrence.occurrence_date
+                )
+                if adv_days_max and occ_local_date:
+                    max_allowed_date = local_today + timedelta(days=int(adv_days_max))
+                    if occ_local_date > max_allowed_date:
                         raise ValidationError(
                             f"Advance bookings beyond {adv_days_max} days are not permitted.",
                             code="ADVANCE_WINDOW_EXCEEDED",

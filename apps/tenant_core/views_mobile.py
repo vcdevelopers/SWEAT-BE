@@ -1780,6 +1780,59 @@ class MobileScheduleView(APIView):
         now = timezone.now()
         local_now = now.astimezone(local_tz)
 
+        # Resolve effective booking policy & member's advance-booking window / upcoming limit
+        from .services_booking_policy import BookingPolicyService
+        from .services_bookings import BookingWaitlistAttendanceService
+        from .models_bookings import Booking as _BookingModel, AttendancePolicySet as _APSModel, MemberAttendanceState as _MASModel
+
+        policy_branch = branch_obj if (effective_branch_id and effective_branch_id != 'all' and 'branch_obj' in locals() and branch_obj) else user_home_branch
+        schedule_org = (
+            getattr(policy_branch, 'organization', None)
+            or (active_mems[0].organization if active_mems else None)
+            or getattr(user, 'organization', None)
+        )
+        effective_bp = BookingPolicyService.get_effective_policy(schedule_org, branch=policy_branch, db_alias=alias) if schedule_org else {}
+        schedule_max_upcoming = int(effective_bp.get('max_upcoming_bookings') or 7)
+        restricted_max_adv = int(effective_bp.get('restricted_max_advance_bookings') or 1)
+
+        if active_mems:
+            schedule_adv_days_max = max(
+                BookingWaitlistAttendanceService.get_effective_advance_booking_days(
+                    schedule_org, branch=policy_branch, membership=m, db_alias=alias, effective_bp=effective_bp
+                )
+                for m in active_mems
+            )
+        else:
+            schedule_adv_days_max = BookingWaitlistAttendanceService.get_effective_advance_booking_days(
+                schedule_org, branch=policy_branch, membership=None, db_alias=alias, effective_bp=effective_bp
+            )
+
+        member_upcoming_count = 0
+        member_booking_mode = 'NORMAL'
+        if user_profile:
+            member_upcoming_count = (
+                _BookingModel.objects.using(alias)
+                .filter(
+                    user_profile=user_profile,
+                    status__in=['CONFIRMED', 'RESERVED', 'BOOKED'],
+                    occurrence__start_at__gt=now,
+                )
+                .exclude(is_guest_pass=True)
+                .count()
+            )
+            if schedule_org:
+                aps_obj = _APSModel.objects.using(alias).filter(organization=schedule_org, status='ACTIVE').first()
+                if aps_obj:
+                    mas_obj = _MASModel.objects.using(alias).filter(
+                        user_profile=user_profile,
+                        attendance_policy_set=aps_obj,
+                    ).first()
+                    if mas_obj and mas_obj.booking_mode == 'SINGLE_BOOKING':
+                        cooling_days = int(effective_bp.get('no_show_cooling_off_days') or getattr(aps_obj, 'restriction_duration_days', 7) or 7)
+                        if not (mas_obj.restriction_started_at and now > (mas_obj.restriction_started_at + timedelta(days=cooling_days))):
+                            member_booking_mode = 'SINGLE_BOOKING'
+                            restricted_max_adv = int(mas_obj.current_max_advance_bookings or restricted_max_adv)
+
         date_str = request.query_params.get('date')
         if date_str:
             try:
@@ -2151,14 +2204,25 @@ class MobileScheduleView(APIView):
                             ineligible_reason = f"Class '{template.name}' is not included in package version {eff_mem.package_version.version_number if (eff_mem and eff_mem.package_version) else 1}."
 
                 if is_included and eff_mem and occ.start_at:
-                    adv_override = BookingWaitlistAttendanceService.get_membership_effective_perks(
-                        eff_mem, db_alias=alias
-                    ).get('advance_booking_days_override')
-                    if adv_override is not None:
-                        days_ahead = (occ.start_at.astimezone(local_tz).date() - local_now.date()).days
-                        if days_ahead > int(adv_override):
-                            is_included = False
-                            ineligible_reason = f"Bookings open up to {int(adv_override)} days in advance under your plan."
+                    eff_adv_days = BookingWaitlistAttendanceService.get_effective_advance_booking_days(
+                        schedule_org,
+                        branch=occ.branch,
+                        membership=eff_mem,
+                        db_alias=alias,
+                        effective_bp=effective_bp if (not occ.branch or (policy_branch and occ.branch_id == policy_branch.id)) else None,
+                    )
+                    days_ahead = (occ.start_at.astimezone(local_tz).date() - local_now.date()).days
+                    if eff_adv_days and days_ahead > eff_adv_days:
+                        is_included = False
+                        ineligible_reason = f"Advance bookings beyond {eff_adv_days} days are not permitted under your plan."
+
+                if is_included and not user_booking:
+                    if member_booking_mode == 'SINGLE_BOOKING' and member_upcoming_count >= restricted_max_adv:
+                        is_included = False
+                        ineligible_reason = f"Booking restricted due to previous no-shows. Maximum active advance bookings allowed: {restricted_max_adv}."
+                    elif schedule_max_upcoming and member_upcoming_count >= schedule_max_upcoming:
+                        is_included = False
+                        ineligible_reason = f"Maximum upcoming bookings ({schedule_max_upcoming}) reached."
 
             can_book_flag = is_bookable and is_included and not is_full and not has_started and not has_ended
 
@@ -2249,6 +2313,11 @@ class MobileScheduleView(APIView):
             'branch_id': effective_branch_id,
             'home_branch_id': str(user_home_branch.id) if user_home_branch else None,
             'home_branch_name': user_home_branch.name if user_home_branch else None,
+            'advance_booking_days_max': schedule_adv_days_max,
+            'max_upcoming_bookings': schedule_max_upcoming,
+            'upcoming_bookings_count': member_upcoming_count,
+            'booking_mode': member_booking_mode,
+            'restricted_max_advance_bookings': restricted_max_adv,
             'classes_count': len(results),
             'categories': dedup_categories,
             'purchased_programs': purchased_programs,

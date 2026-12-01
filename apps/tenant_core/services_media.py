@@ -32,6 +32,20 @@ def build_signed_media_url(file_name: str) -> str:
     return f"{settings.MEDIA_URL}{file_name}?sig={quote(token, safe='')}"
 
 
+def sign_media_url_if_local(url: Optional[str]) -> str:
+    """Sign relative ``/media/...`` URLs for ProtectedMediaView; leave external URLs untouched."""
+    if not url:
+        return ''
+    if url.startswith(('http://', 'https://', 'data:', 'blob:')):
+        return url
+    media_prefix = settings.MEDIA_URL if settings.MEDIA_URL.startswith('/') else f'/{settings.MEDIA_URL}'
+    if url.startswith(media_prefix):
+        rel_path = url[len(media_prefix):].split('?', 1)[0].lstrip('/')
+        if rel_path:
+            return build_signed_media_url(rel_path)
+    return url
+
+
 def is_valid_media_signature(token: Optional[str], file_name: str) -> bool:
     """True when ``token`` was issued for exactly ``file_name`` and has not expired."""
     if not token:

@@ -1422,22 +1422,27 @@ class ClassOccurrenceViewSet(viewsets.ModelViewSet):
                     workout_item = itm
                     break
 
-            # Fallback by shot_date if raw_import_data not matched
+            # Fallback by shot_date if raw_import_data not matched (same category only, so a
+            # Pilates class never borrows a Bootcamp video of a shared movement name).
             if not workout_item:
-                workout_item = WorkoutContentItem.objects.using(alias).filter(
+                _sd = WorkoutContentItem.objects.using(alias).filter(
                     shot_date=occ_date,
                     movement_name__icontains=template_name,
                     status='ACTIVE'
-                ).first()
+                )
+                if category_code:
+                    _sd = _sd.filter(raw_import_data__category_code=category_code)
+                workout_item = _sd.first()
 
         # 3. Fall back to generic template match if no date-matched video exists
+        # (category-scoped: never cross Pilates <-> Bootcamp on a shared name like "Sweat Athletic").
         if not video_url and not workout_item:
-            workout_item = (
-                WorkoutContentItem.objects.using(alias)
-                .filter(movement_name__icontains=template_name, status='ACTIVE')
-                .order_by('-created_at')
-                .first()
+            _gq = WorkoutContentItem.objects.using(alias).filter(
+                movement_name__icontains=template_name, status='ACTIVE'
             )
+            if category_code:
+                _gq = _gq.filter(raw_import_data__category_code=category_code)
+            workout_item = _gq.order_by('-created_at').first()
 
         if workout_item:
             if not video_url:

@@ -1990,12 +1990,18 @@ class MobileScheduleView(APIView):
                         else:
                             _wi = _itm
                             break
-                    # 2. fallback: same shot_date + template name
+                    # 2. fallback: same shot_date + template name (same category only)
                     if not _wi:
-                        _wi = _WCI.objects.using(alias).filter(shot_date=_occ_date, movement_name__icontains=_tpl_name, status='ACTIVE').first()
-                # 3. final fallback: newest generic template-name match
+                        _q2 = _WCI.objects.using(alias).filter(shot_date=_occ_date, movement_name__icontains=_tpl_name, status='ACTIVE')
+                        if _cat_code:
+                            _q2 = _q2.filter(raw_import_data__category_code=_cat_code)
+                        _wi = _q2.first()
+                # 3. final fallback: newest generic template-name match (same category only)
                 if not _wi:
-                    _wi = _WCI.objects.using(alias).filter(movement_name__icontains=_tpl_name, status='ACTIVE').order_by('-created_at').first()
+                    _q3 = _WCI.objects.using(alias).filter(movement_name__icontains=_tpl_name, status='ACTIVE')
+                    if _cat_code:
+                        _q3 = _q3.filter(raw_import_data__category_code=_cat_code)
+                    _wi = _q3.order_by('-created_at').first()
                 if _wi:
                     _raw = (_wi.raw_import_data or {}).get('muscles')
                     if _raw:

@@ -345,6 +345,66 @@ class MemberAssessment(models.Model):
     coach_areas_to_develop = models.TextField(null=True, blank=True)
     workout_prescription = models.TextField(null=True, blank=True)
     diet_prescription = models.TextField(null=True, blank=True)
+
+    # =========================================================================
+    # PHASE 2: 15-DAY NUTRITION ONBOARDING & REVIEWED STARTER GUIDANCE
+    # =========================================================================
+    DIETARY_PREFERENCE_CHOICES = [
+        ('VEGETARIAN', 'Vegetarian'),
+        ('NON_VEGETARIAN', 'Non-Vegetarian'),
+        ('VEGAN', 'Vegan'),
+        ('EGGETARIAN', 'Eggetarian'),
+        ('OTHER', 'Other'),
+    ]
+    ALLERGY_STATUS_CHOICES = [
+        ('UNKNOWN', 'Unknown / Not yet asked'),
+        ('NONE_REPORTED', 'None reported'),
+        ('HAS_ALLERGIES', 'Allergies or intolerances reported'),
+    ]
+    NUTRITION_PLAN_STATUS_CHOICES = [
+        ('NOT_GENERATED', 'Not generated'),
+        ('DRAFT', 'Draft (Pending review)'),
+        ('REVIEW_REQUIRED', 'Review required before publication'),
+        ('NEEDS_CHANGES', 'Needs changes'),
+        ('APPROVED', 'Approved for sharing'),
+        ('UNAVAILABLE', 'Unavailable (Missing required measurements)'),
+    ]
+    NUTRITION_ONBOARDING_STATUS_CHOICES = [
+        ('NOT_OFFERED', 'Not offered'),
+        ('OFFERED', 'Offered'),
+        ('ACCEPTED', 'Accepted (Pending activation)'),
+        ('ACTIVE', 'Active (15-day period running)'),
+        ('COMPLETED', 'Completed'),
+        ('DECLINED', 'Declined'),
+        ('CANCELLED', 'Cancelled'),
+    ]
+
+    dietary_preference = models.CharField(max_length=30, choices=DIETARY_PREFERENCE_CHOICES, blank=True, default='')
+    allergies_status = models.CharField(max_length=20, choices=ALLERGY_STATUS_CHOICES, default='UNKNOWN')
+    food_allergies = models.JSONField(default=list, blank=True)
+    foods_to_avoid = models.TextField(blank=True, default='')
+    meal_timing_notes = models.TextField(blank=True, default='')
+
+    nutrition_plan_status = models.CharField(max_length=30, choices=NUTRITION_PLAN_STATUS_CHOICES, default='NOT_GENERATED')
+    fifteen_day_nutrition_plan = models.JSONField(default=dict, blank=True)
+    nutrition_plan_reviewed_by = models.ForeignKey(
+        TenantUser, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    nutrition_plan_reviewed_at = models.DateTimeField(null=True, blank=True)
+    nutrition_plan_review_notes = models.TextField(blank=True, default='')
+
+    nutrition_onboarding_status = models.CharField(
+        max_length=30, choices=NUTRITION_ONBOARDING_STATUS_CHOICES, default='NOT_OFFERED'
+    )
+    nutrition_onboarding_started_at = models.DateTimeField(null=True, blank=True)
+    nutrition_onboarding_end_date = models.DateField(null=True, blank=True)
+    nutrition_onboarding_checkins = models.JSONField(default=list, blank=True)
+    nutrition_followup_opt_in = models.BooleanField(default=True)
+    nutrition_followup_task_id = models.UUIDField(null=True, blank=True)
+    nutrition_consultation_booked = models.BooleanField(default=False)
+    nutrition_paid_membership = models.ForeignKey(
+        Membership, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
     whatsapp_dispatch_status = models.CharField(max_length=30, default='NOT_REQUESTED')
     reassessment_interval_weeks = models.PositiveIntegerField(default=6)
 

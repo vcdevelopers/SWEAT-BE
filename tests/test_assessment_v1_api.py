@@ -497,3 +497,110 @@ class AssessmentApiTestCase(TestCase):
         resp = view(req, pk=str(assessment.id))
         self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED)
         self.assertEqual(resp.data['status'], 'PROCESSING')
+
+    def test_nutrition_generate_review_lifecycle_and_tv_privacy(self):
+        """Phase 2 end-to-end: generate -> member 403 on review -> staff approve -> active Day-15 task -> TV privacy."""
+        from apps.tenant_core.models_crm import SalesFollowupTask
+        from apps.tenant_core.models_wellness import NutritionTarget
+        from apps.tenant_core.views_assessment import StudioScreenPairingView
+
+        assessment = MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            user_profile=self.member_profile,
+            member_name='Member One',
+            measured_height_cm=175,
+            measured_weight_kg=80,
+            dietary_preference='VEGETARIAN',
+            allergies_status='UNKNOWN',
+            food_allergies=['peanuts'],
+            foods_to_avoid='mushroom',
+            status='APPROVED',
+        )
+
+        # 1. Generate 15-day plan -> REVIEW_REQUIRED because allergies_status='UNKNOWN'
+        gen_view = AssessmentSessionViewSet.as_view({'post': 'generate_nutrition'})
+        req_gen = self.factory.post(f'/api/v1/tenant/assessments/{assessment.id}/nutrition/generate/', {}, format='json')
+        force_authenticate(req_gen, user=self.coach)
+        resp_gen = gen_view(req_gen, pk=str(assessment.id))
+        self.assertEqual(resp_gen.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_gen.data['nutrition_plan_status'], 'REVIEW_REQUIRED')
+        self.assertEqual(len(resp_gen.data['fifteen_day_nutrition_plan']['days']), 15)
+
+        # 2. Member cannot approve/review nutrition plan -> 403
+        rev_view = AssessmentSessionViewSet.as_view({'post': 'review_nutrition'})
+        req_mem = self.factory.post(
+            f'/api/v1/tenant/assessments/{assessment.id}/nutrition/review/',
+            {'decision': 'APPROVED'},
+            format='json',
+        )
+        force_authenticate(req_mem, user=self.member_user)
+        resp_mem = rev_view(req_mem, pk=str(assessment.id))
+        self.assertEqual(resp_mem.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 3. Staff approves -> APPROVED + syncs NutritionTarget
+        req_ok = self.factory.post(
+            f'/api/v1/tenant/assessments/{assessment.id}/nutrition/review/',
+            {'decision': 'APPROVED', 'review_notes': 'Private clinical note'},
+            format='json',
+        )
+        force_authenticate(req_ok, user=self.coach)
+        resp_ok = rev_view(req_ok, pk=str(assessment.id))
+        self.assertEqual(resp_ok.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_ok.data['nutrition_plan_status'], 'APPROVED')
+        self.assertTrue(NutritionTarget.objects.using(DB).filter(profile=self.member_profile).exists())
+
+        # 4. Activate onboarding -> creates single idempotent Day-15 SalesFollowupTask
+        life_view = AssessmentSessionViewSet.as_view({'post': 'nutrition_lifecycle'})
+        for payload in (
+            {'target_status': 'OFFERED'},
+            {'target_status': 'ACTIVE', 'followup_opt_in': True},
+            {'checkin_day': 3, 'checkin_note': 'Feeling energized'},
+        ):
+            req_l = self.factory.post(
+                f'/api/v1/tenant/assessments/{assessment.id}/nutrition/lifecycle/',
+                payload,
+                format='json',
+            )
+            force_authenticate(req_l, user=self.coach)
+            resp_l = life_view(req_l, pk=str(assessment.id))
+            self.assertEqual(resp_l.status_code, status.HTTP_200_OK)
+
+        ext_ref = f'assessment_nutrition_day15:{assessment.id}'
+        self.assertEqual(SalesFollowupTask.objects.using(DB).filter(external_reference=ext_ref).count(), 1)
+
+        # 5. Studio TV summary includes nutrition_summary but excludes private allergies/avoid/review notes
+        assessment.refresh_from_db(using=DB)
+        tv_payload = StudioScreenPairingView()._approved_summary(assessment, DB)
+        self.assertIsNotNone(tv_payload.get('nutrition_summary'))
+        tv_text = str(tv_payload)
+        self.assertNotIn('peanuts', tv_text)
+        self.assertNotIn('mushroom', tv_text)
+        self.assertNotIn('Private clinical note', tv_text)
+
+    def test_nutrition_decline_does_not_create_followup_task(self):
+        """Declining the 15-day nutrition offer never creates a Day-15 SalesFollowupTask."""
+        from apps.tenant_core.models_crm import SalesFollowupTask
+
+        assessment = MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            user_profile=self.member_profile,
+            nutrition_plan_status='APPROVED',
+            nutrition_onboarding_status='OFFERED',
+        )
+        life_view = AssessmentSessionViewSet.as_view({'post': 'nutrition_lifecycle'})
+        req = self.factory.post(
+            f'/api/v1/tenant/assessments/{assessment.id}/nutrition/lifecycle/',
+            {'target_status': 'DECLINED'},
+            format='json',
+        )
+        force_authenticate(req, user=self.coach)
+        resp = life_view(req, pk=str(assessment.id))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['nutrition_onboarding_status'], 'DECLINED')
+        self.assertFalse(
+            SalesFollowupTask.objects.using(DB)
+            .filter(external_reference=f'assessment_nutrition_day15:{assessment.id}')
+            .exists()
+        )

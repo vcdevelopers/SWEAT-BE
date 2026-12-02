@@ -139,6 +139,7 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
     recommended_package = serializers.SerializerMethodField()
     alternatives = serializers.SerializerMethodField()
     signed_off_by_name = serializers.SerializerMethodField()
+    nutrition_plan_reviewed_by_name = serializers.SerializerMethodField()
     medical_clearance_document_url = serializers.SerializerMethodField()
     medical_clearance_updated_by_name = serializers.SerializerMethodField()
     photos = serializers.SerializerMethodField()
@@ -221,6 +222,24 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
             'coach_areas_to_develop',
             'workout_prescription',
             'diet_prescription',
+            'dietary_preference',
+            'allergies_status',
+            'food_allergies',
+            'foods_to_avoid',
+            'meal_timing_notes',
+            'nutrition_plan_status',
+            'fifteen_day_nutrition_plan',
+            'nutrition_plan_reviewed_by_name',
+            'nutrition_plan_reviewed_at',
+            'nutrition_plan_review_notes',
+            'nutrition_onboarding_status',
+            'nutrition_onboarding_started_at',
+            'nutrition_onboarding_end_date',
+            'nutrition_onboarding_checkins',
+            'nutrition_followup_opt_in',
+            'nutrition_followup_task_id',
+            'nutrition_consultation_booked',
+            'nutrition_paid_membership',
             'reassessment_interval_weeks',
             # Media
             'photos',
@@ -299,6 +318,12 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
             return f"{obj.coach_signed_off_by.first_name} {obj.coach_signed_off_by.last_name}".strip()
         return ''
 
+    def get_nutrition_plan_reviewed_by_name(self, obj) -> str:
+        u = getattr(obj, 'nutrition_plan_reviewed_by', None)
+        if not u:
+            return ''
+        return f"{u.first_name} {u.last_name}".strip() or u.email
+
     def get_medical_clearance_document_url(self, obj) -> str | None:
         doc = getattr(obj, 'medical_clearance_document', None)
         if doc:
@@ -357,14 +382,15 @@ class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
         elif isinstance(data, dict):
             data = dict(data)
 
-        # Parse JSON-encoded health_screening when submitted via FormData (multipart)
-        hs = data.get('health_screening')
-        if isinstance(hs, str) and hs.strip():
-            import json
-            try:
-                data['health_screening'] = json.loads(hs)
-            except (ValueError, TypeError):
-                pass
+        # Parse JSON-encoded health_screening only for plain dicts (QueryDict is parsed natively by DRF JSONField)
+        if not hasattr(data, 'getlist'):
+            hs = data.get('health_screening')
+            if isinstance(hs, str) and hs.strip():
+                import json
+                try:
+                    data['health_screening'] = json.loads(hs)
+                except (ValueError, TypeError):
+                    pass
 
         # Normalize biological sex choices ('M', 'm', 'male' -> 'MALE')
         sex = data.get('member_sex')
@@ -454,7 +480,31 @@ class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
             'coach_areas_to_develop',
             'workout_prescription',
             'diet_prescription',
+            'dietary_preference',
+            'allergies_status',
+            'food_allergies',
+            'foods_to_avoid',
+            'meal_timing_notes',
+            'nutrition_followup_opt_in',
         ]
+
+
+class NutritionPlanReviewSerializer(serializers.Serializer):
+    decision = serializers.ChoiceField(choices=['APPROVED', 'NEEDS_CHANGES'])
+    review_notes = serializers.CharField(required=False, allow_blank=True, default='')
+
+
+class NutritionOnboardingLifecycleSerializer(serializers.Serializer):
+    target_status = serializers.ChoiceField(
+        choices=['OFFERED', 'ACCEPTED', 'ACTIVE', 'COMPLETED', 'DECLINED', 'CANCELLED'],
+        required=False,
+        allow_null=True,
+    )
+    checkin_note = serializers.CharField(required=False, allow_blank=True, default='')
+    checkin_day = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=15)
+    followup_opt_in = serializers.BooleanField(required=False, allow_null=True, default=None)
+    consultation_booked = serializers.BooleanField(required=False, allow_null=True, default=None)
+    paid_membership_id = serializers.UUIDField(required=False, allow_null=True, default=None)
 
 
 class TimelineEstimatePreviewSerializer(serializers.Serializer):

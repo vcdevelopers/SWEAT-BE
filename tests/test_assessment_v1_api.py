@@ -396,3 +396,65 @@ class AssessmentApiTestCase(TestCase):
         force_authenticate(req, user=self.member_user)
         resp = lead_view(req)
         self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_clear_deferred_assessment_requires_reason_and_transitions_status(self):
+        """Clearing a DEFERRED assessment requires medical_clearance_reason and reopens it to DRAFT."""
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        assessment = MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            user_profile=self.member_profile,
+            screening_outcome='DEFER_MEDICAL_CLEARANCE',
+            status='DEFERRED',
+        )
+        view = AssessmentSessionViewSet.as_view({'patch': 'partial_update'})
+
+        # 1. Missing reason -> 400
+        req_missing = self.factory.patch(
+            f'/api/v1/tenant/assessments/{assessment.id}/',
+            {'screening_outcome': 'CLEARED'},
+            format='json',
+        )
+        force_authenticate(req_missing, user=self.coach)
+        resp_missing = view(req_missing, pk=str(assessment.id))
+        self.assertEqual(resp_missing.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('reason', resp_missing.data['error'].lower())
+
+        # 2. Invalid file extension -> 400
+        bad_file = SimpleUploadedFile('noc.exe', b'bad', content_type='application/octet-stream')
+        req_bad_file = self.factory.patch(
+            f'/api/v1/tenant/assessments/{assessment.id}/',
+            {
+                'screening_outcome': 'PROCEED_WITH_MODIFICATIONS',
+                'medical_clearance_reason': 'Doctor NOC received',
+                'medical_clearance_document': bad_file,
+            },
+            format='multipart',
+        )
+        force_authenticate(req_bad_file, user=self.coach)
+        resp_bad_file = view(req_bad_file, pk=str(assessment.id))
+        self.assertEqual(resp_bad_file.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 3. Valid reason + PDF NOC -> 200 and status transitions to DRAFT
+        pdf_file = SimpleUploadedFile('doctor_noc.pdf', b'%PDF-1.4\n%test', content_type='application/pdf')
+        req_ok = self.factory.patch(
+            f'/api/v1/tenant/assessments/{assessment.id}/',
+            {
+                'screening_outcome': 'PROCEED_WITH_MODIFICATIONS',
+                'medical_clearance_reason': 'Doctor NOC received; cleared for low-impact movement',
+                'medical_clearance_document': pdf_file,
+            },
+            format='multipart',
+        )
+        force_authenticate(req_ok, user=self.coach)
+        resp_ok = view(req_ok, pk=str(assessment.id))
+        self.assertEqual(resp_ok.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_ok.data['status'], 'DRAFT')
+        self.assertEqual(resp_ok.data['screening_outcome'], 'PROCEED_WITH_MODIFICATIONS')
+        self.assertEqual(
+            resp_ok.data['medical_clearance_reason'],
+            'Doctor NOC received; cleared for low-impact movement',
+        )
+        self.assertTrue(resp_ok.data['medical_clearance_document_url'])
+        self.assertIsNotNone(resp_ok.data['medical_clearance_updated_at'])

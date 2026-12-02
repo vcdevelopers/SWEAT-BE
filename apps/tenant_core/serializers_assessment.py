@@ -138,6 +138,8 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
     recommended_package = serializers.SerializerMethodField()
     alternatives = serializers.SerializerMethodField()
     signed_off_by_name = serializers.SerializerMethodField()
+    medical_clearance_document_url = serializers.SerializerMethodField()
+    medical_clearance_updated_by_name = serializers.SerializerMethodField()
     photos = serializers.SerializerMethodField()
     photo_front_url = serializers.SerializerMethodField()
     photo_side_url = serializers.SerializerMethodField()
@@ -172,6 +174,10 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
             'health_screening',
             'screening_outcome',
             'screening_coach_notes',
+            'medical_clearance_reason',
+            'medical_clearance_document_url',
+            'medical_clearance_updated_at',
+            'medical_clearance_updated_by_name',
             # Vitals
             'vitals',
             # Movement Battery
@@ -288,6 +294,18 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
             return f"{obj.coach_signed_off_by.first_name} {obj.coach_signed_off_by.last_name}".strip()
         return ''
 
+    def get_medical_clearance_document_url(self, obj) -> str | None:
+        doc = getattr(obj, 'medical_clearance_document', None)
+        if doc:
+            return build_signed_media_url(doc.name)
+        return None
+
+    def get_medical_clearance_updated_by_name(self, obj) -> str:
+        u = getattr(obj, 'medical_clearance_updated_by', None)
+        if not u:
+            return ''
+        return f"{u.first_name} {u.last_name}".strip() or u.email
+
     def get_photo_front_url(self, obj) -> str:
         if obj.photo_front:
             return build_signed_media_url(obj.photo_front.name)
@@ -333,6 +351,15 @@ class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
             data = data.copy()
         elif isinstance(data, dict):
             data = dict(data)
+
+        # Parse JSON-encoded health_screening when submitted via FormData (multipart)
+        hs = data.get('health_screening')
+        if isinstance(hs, str) and hs.strip():
+            import json
+            try:
+                data['health_screening'] = json.loads(hs)
+            except (ValueError, TypeError):
+                pass
 
         # Normalize biological sex choices ('M', 'm', 'male' -> 'MALE')
         sex = data.get('member_sex')
@@ -401,6 +428,7 @@ class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
             'health_screening',
             'screening_outcome',
             'screening_coach_notes',
+            'medical_clearance_reason',
             'measured_height_cm',
             'measured_weight_kg',
             'waist_circumference_cm',

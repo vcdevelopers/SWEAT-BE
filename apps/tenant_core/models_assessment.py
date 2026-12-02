@@ -168,6 +168,18 @@ class MemberAssessment(models.Model):
     )
     screening_outcome = models.CharField(max_length=35, choices=SCREENING_OUTCOME_CHOICES, default='CLEARED')
     screening_coach_notes = models.TextField(null=True, blank=True, help_text="Restrictions, modifications, or physician follow-up")
+    medical_clearance_reason = models.TextField(
+        blank=True, default='',
+        help_text="Reason documented when overriding a deferred/stopped assessment to cleared or modified"
+    )
+    medical_clearance_document = models.FileField(
+        upload_to='assessments/clearances/%Y/%m/', null=True, blank=True,
+        help_text="Optional doctor NOC, medical clearance letter, or signed member agreement"
+    )
+    medical_clearance_updated_by = models.ForeignKey(
+        TenantUser, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    medical_clearance_updated_at = models.DateTimeField(null=True, blank=True)
 
     # =========================================================================
     # SECTION 3: BASELINE BODY, VITALS & METABOLIC ESTIMATES

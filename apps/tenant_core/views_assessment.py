@@ -567,9 +567,13 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             status=status.HTTP_201_CREATED,
         )
 
+    ALLOWED_CLEARANCE_EXTENSIONS = ('.pdf', '.png', '.jpg', '.jpeg', '.webp')
+    MAX_CLEARANCE_BYTES = 10 * 1024 * 1024
+
     def partial_update(self, request, pk=None):
         alias, org = _resolve_db_and_org(request)
         instance = self.get_object()
+        prev_status = instance.status
         write_ser = MemberAssessmentWriteSerializer(instance, data=request.data, partial=True)
         write_ser.is_valid(raise_exception=True)
         if write_ser.validated_data.get('assessment_type') == 'INITIAL' and self._member_has_completed_initial(
@@ -584,7 +588,53 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        new_outcome = write_ser.validated_data.get('screening_outcome', instance.screening_outcome)
+        clearing_halted = (
+            prev_status in ('DEFERRED', 'CANCELLED')
+            and new_outcome in ('CLEARED', 'PROCEED_WITH_MODIFICATIONS')
+        )
+        if clearing_halted:
+            reason = (
+                write_ser.validated_data.get('medical_clearance_reason')
+                or instance.medical_clearance_reason
+                or ''
+            ).strip()
+            if not reason:
+                return Response(
+                    {'error': 'Please provide a reason for clearing or modifying this deferred assessment.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        clearance_doc = request.FILES.get('medical_clearance_document')
+        if clearance_doc:
+            import os
+            ext = os.path.splitext(clearance_doc.name or '')[1].lower()
+            if ext not in self.ALLOWED_CLEARANCE_EXTENSIONS:
+                return Response(
+                    {'error': 'Unsupported file type. Upload a PDF, PNG, JPG, JPEG, or WEBP document.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if getattr(clearance_doc, 'size', 0) > self.MAX_CLEARANCE_BYTES:
+                return Response(
+                    {'error': 'Medical clearance document must be 10 MB or smaller.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         write_ser.save()
+
+        if clearance_doc:
+            instance.medical_clearance_document = clearance_doc
+
+        if clearing_halted:
+            instance.status = 'TESTING' if instance.functional_tests_payload else 'DRAFT'
+            instance.medical_clearance_updated_by = request.user
+            instance.medical_clearance_updated_at = timezone.now()
+        elif prev_status not in ('APPROVED', 'REJECTED') and new_outcome in (
+            'DEFER_MEDICAL_CLEARANCE',
+            'STOPPED_SAFETY_CONCERNS',
+        ):
+            instance.status = 'DEFERRED' if new_outcome == 'DEFER_MEDICAL_CLEARANCE' else 'CANCELLED'
 
         if instance.measured_height_cm and instance.measured_weight_kg:
             instance.calculated_bmi = Decimal(str(round(float(instance.measured_weight_kg) / ((float(instance.measured_height_cm) / 100.0) ** 2), 1)))

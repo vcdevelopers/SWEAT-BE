@@ -362,7 +362,10 @@ class BookingWaitlistAttendanceService:
                 entitlement_type__in=['CROSS_BRANCH', 'CROSS_BRANCH_SESSION'],
             ).filter(models.Q(is_unlimited=True) | models.Q(allocated_units__gt=0)).exists()
 
-        if pkg and not (_is_cross_branch and has_passport):
+        # Package branch availability is a SALES/catalog config (where a package can be
+        # purchased), not an attendance restriction. Only enforce it for CROSS-branch
+        # bookings without a passport; never block a member at their own home branch.
+        if pkg and _is_cross_branch and not has_passport:
             pba_qs = PackageBranchAvailability.objects.using(alias).filter(package=pkg)
             if pba_qs.exists() and not pba_qs.filter(branch=occurrence.branch, status='ENABLED').exists():
                 return False, f"Your package is not valid at '{occurrence.branch.name}'."

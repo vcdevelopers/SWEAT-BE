@@ -885,13 +885,19 @@ class ClassOccurrenceViewSet(viewsets.ModelViewSet):
         'update': 'ops.classes.edit',
         'partial_update': 'ops.classes.edit',
         'destroy': 'ops.classes.delete',
-        'assign_trainer': 'ops.classes.edit',
-        'unassign_trainer': 'ops.classes.edit',
+        'assign_trainer': 'ops.classes.assign_trainer',
+        'unassign_trainer': 'ops.classes.assign_trainer',
         'assign_content': 'ops.classes.edit',
         'cancel': 'ops.classes.cancel',
         'restore': 'ops.classes.cancel',
         'deactivate': 'ops.classes.cancel',
         'cancellation_preview': 'ops.classes.view',
+    }
+    # Trainer assign/unassign need the granular 'ops.classes.assign_trainer' permission; anyone
+    # who already holds 'ops.classes.edit' keeps the ability via this fallback, so nobody loses access.
+    permission_action_alternatives = {
+        'assign_trainer': ['ops.classes.edit'],
+        'unassign_trainer': ['ops.classes.edit'],
     }
 
     def get_queryset(self):

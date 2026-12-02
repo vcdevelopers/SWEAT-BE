@@ -909,11 +909,24 @@ class ClassOccurrenceViewSet(viewsets.ModelViewSet):
         branch_id = params.get('branch_id')
         category_id = (params.get('category_id') or params.get('category') or '').strip()
         category_code = (params.get('category_code') or '').strip()
-        occ_date = params.get('occurrence_date')
+        # Validate date params so malformed values (e.g. partial-year keystrokes like
+        # "20262-12-31" or "0002-01-02" sent by the CRM date filter) are ignored instead
+        # of raising a DB ValidationError -> 500 that blanks the class list.
+        from datetime import datetime as _dtp
+        def _valid_ymd(_v):
+            if not _v:
+                return None
+            _v = str(_v).strip()
+            try:
+                _dtp.strptime(_v, '%Y-%m-%d')
+                return _v
+            except (ValueError, TypeError):
+                return None
+        occ_date = _valid_ymd(params.get('occurrence_date'))
         status_param = params.get('status')
         trainer_id = params.get('trainer_id')
-        from_date = params.get('from_date')
-        to_date = params.get('to_date')
+        from_date = _valid_ymd(params.get('from_date'))
+        to_date = _valid_ymd(params.get('to_date'))
         check_in_param = params.get('check_in_status')
         search_param = (params.get('search') or '').strip()
 

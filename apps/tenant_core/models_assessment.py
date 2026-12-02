@@ -76,12 +76,18 @@ class MemberAssessment(models.Model):
 
     GOAL_CHOICES = [
         ('FAT_LOSS', 'Fat Loss & Leanness'),
+        ('WEIGHT_GAIN', 'Weight Gain'),
+        ('MUSCLE_BUILDING', 'Muscle Building & Hypertrophy'),
+        ('ABDOMINAL_DEFINITION', 'Abdominal Definition & Core Tone'),
+        ('BODY_RECOMPOSITION', 'Body Recomposition'),
         ('POSTURE_ALIGNMENT', 'Posture & Spine Alignment'),
         ('HYPERTROPHY_GLUTES', 'Lower Body & Glutes Toning'),
         ('STRENGTH_CONDITIONING', 'Strength & Conditioning'),
+        ('ENDURANCE', 'Endurance & Stamina'),
         ('ATHLETIC_PERFORMANCE', 'Athletic Performance & Stamina'),
         ('MOBILITY_LONGEVITY', 'Mobility, Flexibility & Healthy Ageing'),
         ('GENERAL_FITNESS', 'General Health & Wellbeing'),
+        ('CUSTOM', 'Custom Measurable Goal'),
     ]
 
     SCREENING_OUTCOME_CHOICES = [
@@ -151,6 +157,11 @@ class MemberAssessment(models.Model):
     # Goals & Outcomes
     target_goal = models.CharField(max_length=40, choices=GOAL_CHOICES, default='POSTURE_ALIGNMENT')
     stated_goal_outcome = models.TextField(null=True, blank=True, help_text="Member's own words of what they want to achieve")
+    target_metric = models.CharField(max_length=40, blank=True, default='', help_text="Measurable target metric key (e.g. weight_kg, waist_cm, reps, duration_sec)")
+    baseline_value = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True, help_text="Baseline value for the chosen target_metric")
+    target_value = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True, help_text="Goal target value for the chosen target_metric")
+    target_unit = models.CharField(max_length=20, blank=True, default='', help_text="Unit for target_value (e.g. kg, cm, reps, sec, km)")
+    timeline_snapshot = models.JSONField(default=dict, blank=True, help_text="Frozen timeline estimate & milestones captured at approval")
     target_timeline_months = models.PositiveIntegerField(default=3, help_text="Committed duration in months")
     target_timeline_weeks = models.PositiveIntegerField(default=12, help_text="Committed duration in weeks")
     weekly_frequency_days = models.PositiveIntegerField(default=3, help_text="Planned workout days per week")

@@ -39,6 +39,7 @@ from .serializers_assessment import (
     MemberAssessmentDetailSerializer, MemberAssessmentWriteSerializer,
     AssessmentApprovalSerializer, AssessmentTestProgressionSerializer,
     ProgressionApprovalSerializer, AssessmentLeadIntakeSerializer,
+    TimelineEstimatePreviewSerializer,
 )
 from .permissions import RequireActiveTenantAndOrg, TenantRBACPermission
 from .services_assessment import AssessmentEngineService
@@ -136,6 +137,7 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         'scan_status_view': 'performance.assessments.view',
         'comparison': 'performance.assessments.view',
         'test_library': 'performance.assessments.view',
+        'estimate_timeline': 'performance.assessments.view',
         'transformation_status_view': 'performance.assessments.view',
         'transformation': 'performance.assessments.edit',
         'create': 'performance.assessments.create',
@@ -848,6 +850,10 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
                 'transformation_status', 'transformation_payload', 'updated_at'])
             return Response({'error': msg}, status=status.HTTP_403_FORBIDDEN)
 
+        # Idempotency guard: if a build is already queued or running, return 202 without duplicating it.
+        if assessment.transformation_status in ('QUEUED', 'PROCESSING'):
+            return Response({'status': assessment.transformation_status}, status=status.HTTP_202_ACCEPTED)
+
         renderer_name = request.data.get('renderer')
 
         # A three-milestone build is ~90s of hosted round-trips; holding the request open that
@@ -860,11 +866,17 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         )
         if tenant_id:
             try:
+                from django.db import transaction
                 from .tasks_transformation import run_assessment_transformation
-                assessment.transformation_status = 'PROCESSING'
-                assessment.transformation_payload = {}
-                assessment.save(using=alias, update_fields=[
-                    'transformation_status', 'transformation_payload', 'updated_at'])
+                with transaction.atomic(using=alias):
+                    claimed = (
+                        MemberAssessment.objects.using(alias)
+                        .filter(pk=assessment.pk)
+                        .exclude(transformation_status__in=['QUEUED', 'PROCESSING'])
+                        .update(transformation_status='PROCESSING', transformation_payload={})
+                    )
+                if not claimed:
+                    return Response({'status': 'PROCESSING'}, status=status.HTTP_202_ACCEPTED)
                 run_assessment_transformation.delay(
                     tenant_id=str(tenant_id),
                     assessment_id=str(assessment.id),
@@ -953,6 +965,56 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         """
         from .assessment_test_library import library_payload
         return Response(library_payload(), status=status.HTTP_200_OK)
+
+    def estimate_timeline(self, request):
+        """
+        POST /api/v1/tenant/assessments/estimate-timeline/
+
+        Non-mutating preview of the goal-driven days estimate and 3 dynamic checkpoints.
+        Uses calculate_metabolic_nutrition_plan when weight + height are supplied so the
+        preview matches the server's TDEE and calorie target without double-counting activity.
+        """
+        ser = TimelineEstimatePreviewSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        val = ser.validated_data
+
+        tdee_kcal = val.get('tdee_kcal')
+        daily_calorie_target = val.get('daily_calorie_target')
+        wt = val.get('current_weight_kg')
+        ht = val.get('current_height_cm')
+        goal = val.get('target_goal', 'POSTURE_ALIGNMENT')
+
+        if (tdee_kcal is None or daily_calorie_target is None) and wt and ht:
+            plan = calculate_metabolic_nutrition_plan(
+                weight_kg=float(wt),
+                height_cm=float(ht),
+                age=val.get('age_years'),
+                sex=val.get('member_sex') or None,
+                activity_level=val.get('activity_level') or 'MODERATELY_ACTIVE',
+                goal=goal,
+            )
+            tdee_kcal = plan['tdee_kcal']
+            daily_calorie_target = plan['daily_calorie_target']
+
+        from .services_assessment_timeline import estimate_timeline as compute_timeline
+        est = compute_timeline(
+            goal=goal,
+            current_weight_kg=wt,
+            target_weight_kg=val.get('target_weight_kg'),
+            current_waist_cm=val.get('current_waist_cm'),
+            tdee_kcal=tdee_kcal,
+            daily_calorie_target=daily_calorie_target,
+            target_metric=val.get('target_metric', ''),
+            baseline_value=val.get('baseline_value'),
+            target_value=val.get('target_value'),
+            target_unit=val.get('target_unit', ''),
+            weekly_frequency_days=val.get('weekly_frequency_days', 3),
+            committed_weeks=val.get('committed_weeks'),
+            screening_outcome=val.get('screening_outcome') or None,
+            health_screening=val.get('health_screening') or {},
+            age_years=val.get('age_years'),
+        )
+        return Response(est, status=status.HTTP_200_OK)
 
     def scan_status_view(self, request, pk=None):
         """
@@ -1050,6 +1112,12 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         app_ser = AssessmentApprovalSerializer(data=request.data)
         app_ser.is_valid(raise_exception=True)
         val = app_ser.validated_data
+        if not getattr(assessment, 'timeline_snapshot', None):
+            from .services_assessment_timeline import timeline_for_assessment
+            assessment.timeline_snapshot = timeline_for_assessment(
+                assessment, getattr(assessment, 'previous_assessment', None)
+            )
+            assessment.save(using=alias, update_fields=['timeline_snapshot', 'updated_at'])
         approved = AssessmentEngineService.approve_and_dispatch(
             assessment=assessment, reviewer_user=request.user, coach_notes=val.get('coach_notes'),
             workout_prescription=val.get('workout_prescription'), diet_prescription=val.get('diet_prescription'),
@@ -1169,11 +1237,21 @@ class StudioScreenPairingView(APIView):
                     if e.entitlement_type in ['HOME_BRANCH_SESSION', 'CLASS_SESSION', 'PERSONAL_TRAINING_SESSION', 'OPEN_ACCESS']:
                         sessions = 365 if e.is_unlimited else int(e.allocated_units or 0)
 
+        approved_timeline = getattr(assessment, 'timeline_snapshot', None) or None
+        if not approved_timeline:
+            try:
+                from .services_assessment_timeline import timeline_for_assessment
+                approved_timeline = timeline_for_assessment(assessment, getattr(assessment, 'previous_assessment', None))
+            except Exception:
+                approved_timeline = None
+
         return {
             'id': str(assessment.id), 'status': assessment.status, 'member_name': assessment.member_name,
             'is_approved': True, 'connected': True, 'target_goal': assessment.get_target_goal_display(),
             'stated_goal_outcome': assessment.stated_goal_outcome, 'timeline_weeks': assessment.target_timeline_weeks,
-            'timeline_months': assessment.target_timeline_months, 'posture_score': float(assessment.posture_score or 0),
+            'timeline_months': assessment.target_timeline_months,
+            'timeline_estimate': approved_timeline,
+            'posture_score': float(assessment.posture_score or 0),
             'capability_matrix': assessment.capability_matrix or {},
             'recommended_package': {
                 'name': rec_pkg.name if rec_pkg else 'Tailored Studio Plan',

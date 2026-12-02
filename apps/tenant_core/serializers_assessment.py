@@ -119,10 +119,11 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
 
     def get_timeline_estimate(self, obj):
         """
-        A week range rather than a date. The specification forbids promising a result by a
-        fixed date, and requires the range be recalculated at reassessment from the member's
-        own trend.
+        A day/week range rather than a date. Approved records return their frozen
+        timeline_snapshot so historical estimates never silently drift.
         """
+        if getattr(obj, 'status', None) == 'APPROVED' and getattr(obj, 'timeline_snapshot', None):
+            return obj.timeline_snapshot
         try:
             from .services_assessment_timeline import timeline_for_assessment
             return timeline_for_assessment(obj, getattr(obj, 'previous_assessment', None))
@@ -164,6 +165,10 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
             'preferred_training_style',
             'target_goal',
             'stated_goal_outcome',
+            'target_metric',
+            'baseline_value',
+            'target_value',
+            'target_unit',
             'target_timeline_months',
             'target_timeline_weeks',
             'weekly_frequency_days',
@@ -419,6 +424,10 @@ class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
             'preferred_training_style',
             'target_goal',
             'stated_goal_outcome',
+            'target_metric',
+            'baseline_value',
+            'target_value',
+            'target_unit',
             'target_timeline_months',
             'target_timeline_weeks',
             'weekly_frequency_days',
@@ -446,6 +455,28 @@ class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
             'workout_prescription',
             'diet_prescription',
         ]
+
+
+class TimelineEstimatePreviewSerializer(serializers.Serializer):
+    """Validates non-mutating timeline estimate preview requests from Step 5 (Goals)."""
+    target_goal = serializers.CharField(max_length=40, required=False, default='POSTURE_ALIGNMENT')
+    current_weight_kg = serializers.FloatField(required=False, allow_null=True, min_value=20, max_value=350)
+    target_weight_kg = serializers.FloatField(required=False, allow_null=True, min_value=20, max_value=350)
+    current_height_cm = serializers.FloatField(required=False, allow_null=True, min_value=80, max_value=260)
+    current_waist_cm = serializers.FloatField(required=False, allow_null=True, min_value=30, max_value=250)
+    activity_level = serializers.CharField(max_length=30, required=False, allow_blank=True, default='MODERATELY_ACTIVE')
+    age_years = serializers.IntegerField(required=False, allow_null=True, min_value=5, max_value=120)
+    member_sex = serializers.CharField(max_length=20, required=False, allow_blank=True, default='')
+    tdee_kcal = serializers.IntegerField(required=False, allow_null=True, min_value=500, max_value=10000)
+    daily_calorie_target = serializers.IntegerField(required=False, allow_null=True, min_value=500, max_value=10000)
+    screening_outcome = serializers.CharField(max_length=35, required=False, allow_blank=True, default='')
+    health_screening = serializers.JSONField(required=False, default=dict)
+    target_metric = serializers.CharField(max_length=40, required=False, allow_blank=True, default='')
+    baseline_value = serializers.FloatField(required=False, allow_null=True)
+    target_value = serializers.FloatField(required=False, allow_null=True)
+    target_unit = serializers.CharField(max_length=20, required=False, allow_blank=True, default='')
+    weekly_frequency_days = serializers.IntegerField(required=False, default=3, min_value=1, max_value=7)
+    committed_weeks = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=260)
 
 
 class AssessmentLeadIntakeSerializer(serializers.Serializer):

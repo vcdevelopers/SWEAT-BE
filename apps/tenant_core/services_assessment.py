@@ -192,9 +192,11 @@ class AssessmentEngineService:
             name_low = (pkg.name or '').lower()
 
             score = 100
-            if goal in ['POSTURE_ALIGNMENT'] and ('pilates' in name_low or '1:1' in name_low):
+            if goal in ['POSTURE_ALIGNMENT', 'MOBILITY_LONGEVITY'] and ('pilates' in name_low or '1:1' in name_low):
                 score += 50
-            elif goal in ['FAT_LOSS', 'STRENGTH_CONDITIONING'] and ('bootcamp' in name_low or 'hiit' in name_low):
+            elif goal in ['FAT_LOSS', 'ABDOMINAL_DEFINITION', 'BODY_RECOMPOSITION', 'STRENGTH_CONDITIONING', 'ENDURANCE'] and ('bootcamp' in name_low or 'hiit' in name_low or 'strength' in name_low):
+                score += 50
+            elif goal in ['WEIGHT_GAIN', 'MUSCLE_BUILDING', 'HYPERTROPHY_GLUTES'] and ('strength' in name_low or 'pt' in name_low or '1:1' in name_low):
                 score += 50
             if sessions > 0:
                 score -= min(abs(sessions - total_estimated_sessions), 60)

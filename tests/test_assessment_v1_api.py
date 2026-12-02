@@ -458,3 +458,42 @@ class AssessmentApiTestCase(TestCase):
         )
         self.assertTrue(resp_ok.data['medical_clearance_document_url'])
         self.assertIsNotNone(resp_ok.data['medical_clearance_updated_at'])
+
+    def test_estimate_timeline_preview_endpoint_is_non_mutating(self):
+        """POST /api/v1/tenant/assessments/estimate-timeline/ returns days & 3 checkpoints without creating rows."""
+        before_count = MemberAssessment.objects.using(DB).count()
+        view = AssessmentSessionViewSet.as_view({'post': 'estimate_timeline'})
+        req = self.factory.post(
+            '/api/v1/tenant/assessments/estimate-timeline/',
+            {
+                'target_goal': 'FAT_LOSS',
+                'current_weight_kg': 88.0,
+                'target_weight_kg': 75.0,
+                'weekly_frequency_days': 3,
+            },
+            format='json',
+        )
+        force_authenticate(req, user=self.coach)
+        resp = view(req)
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['status'], 'ESTIMATED')
+        self.assertIsNotNone(resp.data['days_low'])
+        self.assertIsNotNone(resp.data['days_high'])
+        self.assertEqual(len(resp.data['milestones']), 3)
+        self.assertEqual(MemberAssessment.objects.using(DB).count(), before_count)
+
+    def test_transformation_endpoint_is_idempotent_while_processing(self):
+        """Calling POST .../transformation/ while PROCESSING returns 202 without re-queuing."""
+        assessment = MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            user_profile=self.member_profile,
+            consent_image_generation=True,
+            transformation_status='PROCESSING',
+        )
+        view = AssessmentSessionViewSet.as_view({'post': 'transformation'})
+        req = self.factory.post(f'/api/v1/tenant/assessments/{assessment.id}/transformation/', {}, format='json')
+        force_authenticate(req, user=self.coach)
+        resp = view(req, pk=str(assessment.id))
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED)
+        self.assertEqual(resp.data['status'], 'PROCESSING')

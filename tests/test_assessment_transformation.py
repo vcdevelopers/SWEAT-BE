@@ -13,6 +13,7 @@ import unittest
 from apps.tenant_core.services_transformation import (
     MAX_JOINT_DRIFT_RATIO,
     MILESTONE_MONTHS,
+    WAIST_CHANGE_PCT_PER_MONTH,
     FalEditRenderer,
     SilhouetteMorphRenderer,
     TransformationNotPermitted,
@@ -157,7 +158,10 @@ class MilestoneScalingTests(unittest.TestCase):
         a = self._Assessment()
         a.target_weight_kg = 40  # implausible target
         for month in MILESTONE_MONTHS:
-            self.assertLessEqual(TransformationPipeline.waist_reduction_for_month(a, month), round(1.2 * month, 2))
+            self.assertLessEqual(
+                TransformationPipeline.waist_reduction_for_month(a, month),
+                round(WAIST_CHANGE_PCT_PER_MONTH * month, 2),
+            )
 
     def test_no_target_still_yields_a_conservative_default(self):
         a = self._Assessment()
@@ -210,7 +214,7 @@ class ReplicateRendererTests(unittest.TestCase):
         """A provider swap must not quietly change what the model is asked to do."""
         from apps.tenant_core.services_transformation import build_edit_prompt
         prompt = build_edit_prompt(3.0)
-        for forbidden in ('do not alter the face', 'identical pose', 'Do not add muscle'):
+        for forbidden in ('do not alter the face', 'exact same pose', 'do not move the limbs, feet or head'):
             self.assertIn(forbidden.lower(), prompt.lower())
 
     def test_morph_remains_the_default(self):

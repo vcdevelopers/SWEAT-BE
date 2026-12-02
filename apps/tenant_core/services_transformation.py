@@ -256,9 +256,14 @@ class FalEditRenderer:
 # toned lower body - rather than every member getting the same anonymous waist pinch.
 GOAL_EDIT_PHRASING = {
     'FAT_LOSS': 'a visibly leaner build with noticeably less body fat around the waist, belly and torso',
+    'WEIGHT_GAIN': 'a fuller, stronger, healthier build with balanced lean mass',
+    'MUSCLE_BUILDING': 'a more muscular, athletic build with defined shoulders, arms and torso',
+    'ABDOMINAL_DEFINITION': 'a visibly leaner midsection with tighter, more defined abdominal contours',
+    'BODY_RECOMPOSITION': 'a leaner, more athletic build with reduced waist fat and firmer muscle tone',
     'POSTURE_ALIGNMENT': 'a more upright posture, an aligned spine and a slightly leaner, tighter midsection',
     'HYPERTROPHY_GLUTES': 'a more toned and firm lower body and a leaner waist',
     'STRENGTH_CONDITIONING': 'a leaner, more solid and conditioned physique with a tighter waist',
+    'ENDURANCE': 'a leaner, fitter endurance build with a tighter waist',
     'ATHLETIC_PERFORMANCE': 'a leaner, more athletic and defined physique with a tighter waist',
     'MOBILITY_LONGEVITY': 'a healthier, slightly leaner and fitter build with a tighter waist',
     'GENERAL_FITNESS': 'a healthier, slightly leaner and fitter build with a tighter waist',
@@ -275,15 +280,20 @@ def build_edit_prompt(
     goal_label: Optional[str] = None,
     weight_loss_kg: Optional[float] = None,
     stated_outcome: Optional[str] = None,
+    offset_days: Optional[int] = None,
     **_: Any,
 ) -> str:
     look = GOAL_EDIT_PHRASING.get(
         (goal_code or '').upper(),
         'a leaner, fitter build with a slimmer waist',
     )
+    horizon = (
+        f'after {int(offset_days)} days of consistent training'
+        if offset_days and int(offset_days) > 0
+        else 'after several months of consistent fat-loss training'
+    )
     parts = [
-        'Edit this photo to show the SAME person after several months of consistent fat-loss '
-        f'training: {look}. ',
+        f'Edit this photo to show the SAME person {horizon}: {look}. ',
         f'Significantly slim the body - noticeably reduce the belly and waist fat so the stomach is '
         f'clearly flatter, the love handles are smaller and the midsection is visibly tighter, '
         f'roughly a {waist_reduction_pct:.0f} percent smaller waist. Make the fat loss obvious at a '
@@ -673,32 +683,51 @@ class TransformationPipeline:
         }
 
     @classmethod
-    def waist_reduction_for_month(cls, assessment, month: int) -> float:
+    def waist_reduction_for_day(cls, assessment, offset_days: int, total_days: int) -> float:
         """
-        How much narrower the waist is illustrated at a given month.
+        How much narrower the waist is illustrated at a given day offset.
 
-        Driven by the member's own target where one exists, and capped by a conservative rate
-        either way, so the illustration never outruns what training plausibly delivers.
+        Driven by the member's own target where one exists, and capped conservatively
+        at WAIST_CHANGE_PCT_PER_MONTH per 30 days.
         """
-        cap = WAIST_CHANGE_PCT_PER_MONTH * month
+        safe_total = max(1, int(total_days or 90))
+        safe_day = max(1, int(offset_days or 30))
+        cap = WAIST_CHANGE_PCT_PER_MONTH * (safe_day / 30.0)
 
         current = assessment.waist_circumference_cm or assessment.estimated_waist_cm
         target_weight = getattr(assessment, 'target_weight_kg', None)
         current_weight = assessment.measured_weight_kg
 
         if current and target_weight and current_weight and float(current_weight) > float(target_weight):
-            # Waist tends to move roughly in proportion with weight over this range.
             total_pct = (float(current_weight) - float(target_weight)) / float(current_weight) * 100.0
-            share = total_pct * (month / float(max(MILESTONE_MONTHS)))
+            share = total_pct * (safe_day / float(safe_total))
             return round(min(cap, share), 2)
 
         return round(cap, 2)
 
     @classmethod
-    def _build_projection(cls, assessment) -> Dict[str, Any]:
+    def waist_reduction_for_month(cls, assessment, month: int) -> float:
+        """Legacy month-based helper retained for backward compatibility."""
+        return cls.waist_reduction_for_day(assessment, month * 30, max(MILESTONE_MONTHS) * 30)
+
+    @classmethod
+    def _resolve_checkpoints(cls, assessment) -> List[Dict[str, Any]]:
+        """Returns 3 chronological checkpoints derived from the assessment's estimated days."""
+        from .services_assessment_timeline import build_dynamic_checkpoints, timeline_for_assessment
+        try:
+            tl = timeline_for_assessment(assessment, getattr(assessment, 'previous_assessment', None))
+            cps = tl.get('milestones') or []
+            if len(cps) == 3:
+                return cps
+        except Exception:
+            pass
+        return build_dynamic_checkpoints(90)
+
+    @classmethod
+    def _build_projection(cls, assessment, checkpoints: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """
         The member's own target numbers for the preview's data strip: current -> target for
-        waist, weight and body fat, plus month-by-month milestones. Everything comes from this
+        waist, weight and body fat, plus checkpoint milestones. Everything comes from this
         assessment's measurements and goal, so it reads as a plan, not an invented figure.
         """
         def f(v):
@@ -707,8 +736,8 @@ class TransformationPipeline:
             except (TypeError, ValueError):
                 return None
 
-        months = list(MILESTONE_MONTHS)
-        last = max(months)
+        cps = checkpoints or cls._resolve_checkpoints(assessment)
+        total_days = max(cp['offset_days'] for cp in cps) if cps else 90
         labels = dict(getattr(assessment.__class__, 'GOAL_CHOICES', []))
         proj: Dict[str, Any] = {'goal': labels.get(getattr(assessment, 'target_goal', None) or '', '')}
 
@@ -718,15 +747,30 @@ class TransformationPipeline:
         cur_bf = f(getattr(assessment, 'estimated_body_fat_pct', None))
 
         if cur_waist:
-            wm = {m: round(cur_waist * (1 - cls.waist_reduction_for_month(assessment, m) / 100.0), 1) for m in months}
-            proj['waist'] = {'current': round(cur_waist, 1), 'target': wm[last], 'unit': 'cm', 'months': wm}
+            wm = {
+                cp['label']: round(
+                    cur_waist * (1 - cls.waist_reduction_for_day(assessment, cp['offset_days'], total_days) / 100.0),
+                    1,
+                )
+                for cp in cps
+            }
+            last_label = cps[-1]['label']
+            proj['waist'] = {'current': round(cur_waist, 1), 'target': wm[last_label], 'unit': 'cm', 'months': wm}
 
         if cur_weight:
             if tgt_weight and tgt_weight < cur_weight:
                 final = tgt_weight
+            elif tgt_weight and tgt_weight > cur_weight:
+                final = tgt_weight
             else:
-                final = round(cur_weight * (1 - cls.waist_reduction_for_month(assessment, last) / 100.0), 1)
-            wm = {m: round(cur_weight - (cur_weight - final) * (m / float(last)), 1) for m in months}
+                final = round(
+                    cur_weight * (1 - cls.waist_reduction_for_day(assessment, total_days, total_days) / 100.0),
+                    1,
+                )
+            wm = {
+                cp['label']: round(cur_weight - (cur_weight - final) * (cp['offset_days'] / float(total_days)), 1)
+                for cp in cps
+            }
             proj['weight'] = {'current': round(cur_weight, 1), 'target': round(final, 1), 'unit': 'kg', 'months': wm}
 
         if cur_bf:
@@ -788,44 +832,64 @@ class TransformationPipeline:
         }
 
         goal_ctx = cls._goal_context(assessment)
+        checkpoints = cls._resolve_checkpoints(assessment)
+        total_days = max(cp['offset_days'] for cp in checkpoints) if checkpoints else 90
+        result['planning_duration_days'] = total_days
 
-        for month in MILESTONE_MONTHS:
-            reduction = cls.waist_reduction_for_month(assessment, month)
+        for cp in checkpoints:
+            cp_id = cp['id']
+            order = cp['order']
+            offset_days = cp['offset_days']
+            label = cp['label']
+            approx_month = max(1, round(offset_days / 30.0))
+            reduction = cls.waist_reduction_for_day(assessment, offset_days, total_days)
             try:
                 rendered = renderer.render(
                     baseline_bytes,
                     landmarks=baseline_joints,
                     waist_reduction_pct=reduction,
-                    month=month,
+                    month=approx_month,
+                    offset_days=offset_days,
                     **goal_ctx,
                 )
             except TransformationError as exc:
-                result['rejected'][f'month_{month}'] = str(exc)
+                result['rejected'][cp_id] = str(exc)
                 continue
 
             # Step 4's precondition: verify before anything is shown.
             verdict = cls.validate_output(rendered, baseline_norm)
             if not verdict.get('accepted'):
-                result['rejected'][f'month_{month}'] = verdict.get('reason', 'Verification failed.')
+                result['rejected'][cp_id] = verdict.get('reason', 'Verification failed.')
                 continue
 
-            stored = cls._store(assessment, month, rendered, db_alias=db_alias)
-            result['milestones'][f'month_{month}'] = {
+            stored = cls._store(assessment, order, rendered, db_alias=db_alias, offset_days=offset_days)
+            result['milestones'][cp_id] = {
+                'id': cp_id,
+                'order': order,
+                'offset_days': offset_days,
+                'label': label,
                 'url': stored,
                 'waist_reduction_pct': reduction,
                 'verification': verdict,
             }
 
+        if hasattr(assessment, 'milestone_metadata'):
+            assessment.milestone_metadata = {
+                'planning_duration_days': total_days,
+                'checkpoints': checkpoints,
+            }
+
         result['accepted_count'] = len(result['milestones'])
-        result['projection'] = cls._build_projection(assessment)
+        result['projection'] = cls._build_projection(assessment, checkpoints=checkpoints)
         return result
 
     @staticmethod
-    def _store(assessment, month: int, image_bytes: bytes, db_alias: str = 'default') -> str:
+    def _store(assessment, slot: int, image_bytes: bytes, db_alias: str = 'default', offset_days: Optional[int] = None) -> str:
         """Saves a rendered milestone and returns its URL."""
         from django.core.files.base import ContentFile
 
-        filename = f'assessment_{assessment.id}_month_{month}.jpg'
+        suffix = f'day_{offset_days}' if offset_days else f'month_{slot}'
+        filename = f'assessment_{assessment.id}_{suffix}.jpg'
 
         # The model carries URL columns rather than image fields for the milestones, so the
         # bytes go to the same storage the captures use and the URL is recorded.
@@ -834,5 +898,6 @@ class TransformationPipeline:
             f'assessments/transformation/{filename}', ContentFile(image_bytes),
         )
         url = default_storage.url(path)
-        setattr(assessment, f'month_{month}_image_url', url)
+        if 1 <= slot <= 3:
+            setattr(assessment, f'month_{slot}_image_url', url)
         return url

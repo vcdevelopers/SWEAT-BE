@@ -140,6 +140,8 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
     alternatives = serializers.SerializerMethodField()
     signed_off_by_name = serializers.SerializerMethodField()
     nutrition_plan_reviewed_by_name = serializers.SerializerMethodField()
+    objection_guide = serializers.SerializerMethodField()
+    sales_outcome_recorded_by_name = serializers.SerializerMethodField()
     medical_clearance_document_url = serializers.SerializerMethodField()
     medical_clearance_updated_by_name = serializers.SerializerMethodField()
     photos = serializers.SerializerMethodField()
@@ -241,6 +243,20 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
             'nutrition_consultation_booked',
             'nutrition_paid_membership',
             'reassessment_interval_weeks',
+            # Phase 3: Motivational Discovery, Objection Guide & CRM Sales Outcomes
+            'motivation_why',
+            'past_attempts_summary',
+            'readiness_stage',
+            'goal_discovery_answers',
+            'primary_objection',
+            'objection_notes',
+            'objection_guide',
+            'sales_outcome',
+            'sales_outcome_notes',
+            'sales_outcome_recorded_by_name',
+            'sales_outcome_recorded_at',
+            'sales_followup_date',
+            'sales_followup_task_id',
             # Media
             'photos',
             'photo_front_url',
@@ -320,6 +336,16 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
 
     def get_nutrition_plan_reviewed_by_name(self, obj) -> str:
         u = getattr(obj, 'nutrition_plan_reviewed_by', None)
+        if not u:
+            return ''
+        return f"{u.first_name} {u.last_name}".strip() or u.email
+
+    def get_objection_guide(self, obj) -> list:
+        from .services_assessment_sales import get_objection_guide
+        return get_objection_guide(obj)
+
+    def get_sales_outcome_recorded_by_name(self, obj) -> str:
+        u = getattr(obj, 'sales_outcome_recorded_by', None)
         if not u:
             return ''
         return f"{u.first_name} {u.last_name}".strip() or u.email
@@ -486,7 +512,27 @@ class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
             'foods_to_avoid',
             'meal_timing_notes',
             'nutrition_followup_opt_in',
+            'motivation_why',
+            'past_attempts_summary',
+            'readiness_stage',
+            'goal_discovery_answers',
+            'primary_objection',
+            'objection_notes',
         ]
+
+
+class AssessmentSalesOutcomeSerializer(serializers.Serializer):
+    sales_outcome = serializers.ChoiceField(
+        choices=[c[0] for c in MemberAssessment.SALES_OUTCOME_CHOICES]
+    )
+    primary_objection = serializers.ChoiceField(
+        choices=[c[0] for c in MemberAssessment.OBJECTION_CHOICES],
+        required=False,
+        default='NONE',
+    )
+    objection_notes = serializers.CharField(required=False, allow_blank=True, default='')
+    sales_outcome_notes = serializers.CharField(required=False, allow_blank=True, default='')
+    followup_date = serializers.DateField(required=False, allow_null=True, default=None)
 
 
 class NutritionPlanReviewSerializer(serializers.Serializer):

@@ -408,6 +408,56 @@ class MemberAssessment(models.Model):
     whatsapp_dispatch_status = models.CharField(max_length=30, default='NOT_REQUESTED')
     reassessment_interval_weeks = models.PositiveIntegerField(default=6)
 
+    # =========================================================================
+    # PHASE 3: MOTIVATIONAL DISCOVERY, OBJECTION GUIDE & CRM SALES OUTCOMES
+    # =========================================================================
+    READINESS_STAGE_CHOICES = [
+        ('EXPLORING', 'Exploring options'),
+        ('READY_THIS_WEEK', 'Ready to start this week'),
+        ('NEEDS_TIME', 'Needs time to decide'),
+        ('PRICE_SENSITIVE', 'Budget / price sensitive'),
+    ]
+    OBJECTION_CHOICES = [
+        ('NONE', 'No objection raised'),
+        ('PRICE', 'Price / budget concern'),
+        ('TIME', 'Time / schedule constraint'),
+        ('COMMITMENT', 'Long-term commitment concern'),
+        ('PAST_INJURY', 'Fear of injury / past setback'),
+        ('NEEDS_SPOUSE_APPROVAL', 'Needs family / partner discussion'),
+        ('OTHER', 'Other objection'),
+    ]
+    SALES_OUTCOME_CHOICES = [
+        ('PENDING', 'Pending decision'),
+        ('CONVERTED_MEMBERSHIP', 'Converted to membership'),
+        ('PAYMENT_PENDING', 'Payment pending / link sent'),
+        ('TRIAL_OR_CONSULT_BOOKED', 'Trial or consultation booked'),
+        ('FOLLOW_UP_SCHEDULED', 'Follow-up scheduled'),
+        ('DECLINED_PRICE', 'Declined — price'),
+        ('DECLINED_TIMING', 'Declined — timing'),
+        ('NOT_INTERESTED', 'Not interested'),
+    ]
+
+    motivation_why = models.TextField(blank=True, default='')
+    past_attempts_summary = models.TextField(blank=True, default='')
+    readiness_stage = models.CharField(
+        max_length=30, choices=READINESS_STAGE_CHOICES, blank=True, default=''
+    )
+    goal_discovery_answers = models.JSONField(default=dict, blank=True)
+    primary_objection = models.CharField(
+        max_length=40, choices=OBJECTION_CHOICES, default='NONE'
+    )
+    objection_notes = models.TextField(blank=True, default='')
+    sales_outcome = models.CharField(
+        max_length=40, choices=SALES_OUTCOME_CHOICES, default='PENDING'
+    )
+    sales_outcome_notes = models.TextField(blank=True, default='')
+    sales_outcome_recorded_by = models.ForeignKey(
+        TenantUser, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    sales_outcome_recorded_at = models.DateTimeField(null=True, blank=True)
+    sales_followup_date = models.DateField(null=True, blank=True)
+    sales_followup_task_id = models.UUIDField(null=True, blank=True)
+
     # Consents (Section 16 - Opt-in defaults to False)
     consent_body_measurements = models.BooleanField(default=False)
     consent_movement_photos = models.BooleanField(default=False)

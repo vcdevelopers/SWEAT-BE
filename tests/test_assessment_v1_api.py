@@ -604,3 +604,78 @@ class AssessmentApiTestCase(TestCase):
             .filter(external_reference=f'assessment_nutrition_day15:{assessment.id}')
             .exists()
         )
+
+    def test_sales_outcome_syncs_crm_and_stays_private_from_tv(self):
+        """Phase 3: member 403 -> staff records FOLLOW_UP_SCHEDULED -> Lead/History/Activity/Task synced; TV private."""
+        from apps.tenant_core.models_crm import Lead, LeadActivity, LeadStatusHistory, SalesFollowupTask
+        from apps.tenant_core.views_assessment import StudioScreenPairingView
+
+        lead = Lead.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            first_name='Lead',
+            last_name='Prospect',
+            phone_normalized='+919800001111',
+            current_status='TRIAL_ATTENDED',
+        )
+        assessment = MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            lead=lead,
+            member_name='Lead Prospect',
+            motivation_why='Wedding in 3 months',
+            primary_objection='PRICE',
+            objection_notes='Private price objection',
+            status='APPROVED',
+        )
+
+        view = AssessmentSessionViewSet.as_view({'post': 'sales_outcome'})
+
+        # 1. Member blocked -> 403
+        req_mem = self.factory.post(
+            f'/api/v1/tenant/assessments/{assessment.id}/sales-outcome/',
+            {'sales_outcome': 'FOLLOW_UP_SCHEDULED'},
+            format='json',
+        )
+        force_authenticate(req_mem, user=self.member_user)
+        resp_mem = view(req_mem, pk=str(assessment.id))
+        self.assertEqual(resp_mem.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 2. Staff records FOLLOW_UP_SCHEDULED twice -> idempotent LeadActivity & SalesFollowupTask
+        payload = {
+            'sales_outcome': 'FOLLOW_UP_SCHEDULED',
+            'primary_objection': 'PRICE',
+            'objection_notes': 'Private price objection',
+            'sales_outcome_notes': 'Private follow-up call Friday',
+            'followup_date': '2026-12-10',
+        }
+        for _ in range(2):
+            req_ok = self.factory.post(
+                f'/api/v1/tenant/assessments/{assessment.id}/sales-outcome/',
+                payload,
+                format='json',
+            )
+            force_authenticate(req_ok, user=self.coach)
+            resp_ok = view(req_ok, pk=str(assessment.id))
+            self.assertEqual(resp_ok.status_code, status.HTTP_200_OK)
+            self.assertEqual(resp_ok.data['sales_outcome'], 'FOLLOW_UP_SCHEDULED')
+            self.assertTrue(any(c['key'] == 'PRICE' for c in resp_ok.data['objection_guide']))
+
+        lead.refresh_from_db(using=DB)
+        self.assertEqual(lead.current_status, 'FOLLOW_UP_PENDING')
+        self.assertEqual(LeadStatusHistory.objects.using(DB).filter(lead=lead, to_status='FOLLOW_UP_PENDING').count(), 1)
+        self.assertEqual(
+            LeadActivity.objects.using(DB).filter(external_reference=f'assessment_sales_outcome:{assessment.id}').count(),
+            1,
+        )
+        self.assertEqual(
+            SalesFollowupTask.objects.using(DB).filter(external_reference=f'assessment_sales_followup:{assessment.id}').count(),
+            1,
+        )
+
+        # 3. Studio TV summary never leaks discovery/objection/sales notes
+        assessment.refresh_from_db(using=DB)
+        tv_text = str(StudioScreenPairingView()._approved_summary(assessment, DB))
+        self.assertNotIn('Wedding in 3 months', tv_text)
+        self.assertNotIn('Private price objection', tv_text)
+        self.assertNotIn('Private follow-up call Friday', tv_text)

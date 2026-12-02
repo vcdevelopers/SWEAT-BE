@@ -150,6 +150,7 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         'rescan': 'performance.assessments.edit',
         'generate_nutrition': 'performance.assessments.edit',
         'nutrition_lifecycle': 'performance.assessments.edit',
+        'sales_outcome': 'performance.assessments.edit',
         'review_nutrition': 'performance.assessments.approve',
         'approve_and_send': 'performance.assessments.approve',
     }
@@ -1208,6 +1209,34 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             )
         except ValueError as exc:
             return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(MemberAssessmentDetailSerializer(updated, context={'request': request}).data)
+
+    def sales_outcome(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/sales-outcome/ — records objection & CRM sales outcome."""
+        user_type = getattr(request.user, 'user_type', None)
+        is_staff = getattr(request.user, 'is_staff', False)
+        if user_type == 'MEMBER' and not is_staff:
+            return Response(
+                {'error': 'Only staff may record assessment sales outcomes.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        from .serializers_assessment import AssessmentSalesOutcomeSerializer
+        from .services_assessment_sales import record_sales_outcome
+        ser = AssessmentSalesOutcomeSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        val = ser.validated_data
+        updated = record_sales_outcome(
+            assessment,
+            actor_user=request.user,
+            sales_outcome=val['sales_outcome'],
+            primary_objection=val.get('primary_objection', 'NONE'),
+            objection_notes=val.get('objection_notes', ''),
+            sales_outcome_notes=val.get('sales_outcome_notes', ''),
+            followup_date=val.get('followup_date'),
+            db_alias=alias,
+        )
         return Response(MemberAssessmentDetailSerializer(updated, context={'request': request}).data)
 
 

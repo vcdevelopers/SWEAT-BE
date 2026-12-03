@@ -3088,7 +3088,7 @@ class MobileMyBookingsView(APIView):
                 'duration_minutes': template.default_duration_minutes if template else 50,
                 'trainer_name': trainer_name,
                 'booked_at': b.booked_at.isoformat() if b.booked_at else None,
-                'can_reschedule': (b.status in ['CONFIRMED', 'RESERVED']) and not is_past_reschedule_cutoff,
+                'can_reschedule': False,  # TEMP 2026-12-03: rescheduling disabled from backend (remove to re-enable)
                 'can_cancel': (b.status in ['CONFIRMED', 'RESERVED']),
                 'cancellation_cutoff_hours': cutoff_hours,
                 'rescheduling_cutoff_hours': reschedule_cutoff_hours,
@@ -3313,6 +3313,13 @@ class MobileRescheduleBookingView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, booking_id):
+        # TEMPORARY 2026-12-03: rescheduling disabled from the backend while the app
+        # reschedule flow is being fixed. Remove this block to re-enable.
+        return Response(
+            {'detail': 'Rescheduling is temporarily unavailable. Please contact the studio to change your booking.',
+             'code': 'RESCHEDULE_TEMPORARILY_DISABLED'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
         user = request.user
         alias, _ = _resolve_mobile_tenant_and_db(request)
         if not alias:

@@ -2926,7 +2926,8 @@ class MemberViewSet(viewsets.ViewSet):
         if 'phone' in data and profile.user and not is_masked_phone(data['phone']):
             profile.user.phone = data['phone']
             profile.user.save(using=alias)
-        if 'email' in data and profile.user:
+        from .security_utils import is_masked_email
+        if 'email' in data and profile.user and not is_masked_email(data['email']):
             profile.user.email = data['email']
             profile.user.save(using=alias)
         if 'gender' in data:

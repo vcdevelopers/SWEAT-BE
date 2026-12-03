@@ -232,6 +232,16 @@ def is_masked_phone(value: Optional[str]) -> bool:
     )
 
 
+def is_masked_email(value):
+    """Detect whether an email string is already masked so updates never overwrite real data."""
+    if not value:
+        return False
+    val = str(value).strip()
+    if not val:
+        return False
+    return ('***' in val) or ('•' in val) or (val.lower() == 'email hidden')
+
+
 def mask_phone_number(raw_phone: Optional[str]) -> str:
     """
     Format a phone number using the standard privacy mask: ******7890.

@@ -418,9 +418,10 @@ class LeadSerializer(serializers.ModelSerializer):
     def to_internal_value(self, data):
         # Allow phone_normalized and email_normalized to be accepted as aliases for phone and email
         mutable_data = data.copy() if hasattr(data, 'copy') else dict(data)
-        if 'phone_normalized' in mutable_data and not mutable_data.get('phone'):
+        from .security_utils import is_masked_phone, is_masked_email
+        if 'phone_normalized' in mutable_data and not mutable_data.get('phone') and not is_masked_phone(mutable_data.get('phone_normalized')):
             mutable_data['phone'] = mutable_data['phone_normalized']
-        if 'email_normalized' in mutable_data and not mutable_data.get('email'):
+        if 'email_normalized' in mutable_data and not mutable_data.get('email') and not is_masked_email(mutable_data.get('email_normalized')):
             mutable_data['email'] = mutable_data['email_normalized']
         # Allow branch_id as an alias for branch (front-desk / quick-intake payloads)
         if 'branch_id' in mutable_data and not mutable_data.get('branch'):

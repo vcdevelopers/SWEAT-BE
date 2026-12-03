@@ -245,18 +245,6 @@ class VobizInboundWebhookView(APIView):
                     if not is_dest_member:
                         lead = Lead.objects.filter(phone_normalized__icontains=dest_digits).order_by('-created_at').first()
 
-                # First-contact claim: auto-assign an UNASSIGNED lead to the rep who calls it,
-                # so the lead becomes theirs (and is hidden from other reps by lead visibility rules).
-                if lead and rep_user and not getattr(lead, 'assigned_sales_user_id', None):
-                    lead.assigned_sales_user = rep_user
-                    try:
-                        lead.save(update_fields=['assigned_sales_user', 'updated_at'])
-                    except Exception:
-                        try:
-                            lead.save(update_fields=['assigned_sales_user'])
-                        except Exception:
-                            pass
-
                 session = CallSession.objects.filter(provider_attempt_id=call_uuid).first()
                 if not session:
                     session = CallSession.objects.create(
@@ -1000,6 +988,19 @@ class CallDispositionView(APIView):
                 session.user_phone_number = caller_phone or resolved_lead.phone_normalized
                 update_fields.append('user_phone_number')
             session.save(update_fields=update_fields)
+
+            # First-contact claim: when a rep submits the after-call disposition for an
+            # UNASSIGNED lead, the lead becomes theirs. Savepoint-wrapped so a DB hiccup
+            # here can never poison the disposition transaction / affect the call flow.
+            _claim_lead = session.lead or resolved_lead
+            if _claim_lead and user and not getattr(_claim_lead, 'assigned_sales_user_id', None):
+                try:
+                    from django.db import transaction as _txn
+                    with _txn.atomic():
+                        _claim_lead.assigned_sales_user = user
+                        _claim_lead.save(update_fields=['assigned_sales_user'])
+                except Exception:
+                    pass
 
             # Match or auto-create Lead if session has no lead (never auto-create if phone belongs to an existing Member)
             lead = session.lead

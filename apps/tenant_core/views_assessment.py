@@ -127,6 +127,8 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_permissions(self):
+        if getattr(self, 'action', None) == 'my_report':
+            return [IsAuthenticated()]
         if getattr(djsettings, 'ASSESSMENT_RBAC_ENFORCED', False):
             return [IsAuthenticated(), TenantRBACPermission()]
         return [IsAuthenticated()]
@@ -678,7 +680,24 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         return Response(MemberAssessmentDetailSerializer(instance, context={'request': request}).data)
 
     def retrieve(self, request, pk=None):
-        return Response(MemberAssessmentDetailSerializer(self.get_object(), context={'request': request}).data)
+        instance = self.get_object()
+        if getattr(request.user, 'user_type', None) == 'MEMBER':
+            from .serializers_assessment import MemberAssessmentPortalReportSerializer
+            return Response(MemberAssessmentPortalReportSerializer(instance, context={'request': request}).data)
+        return Response(MemberAssessmentDetailSerializer(instance, context={'request': request}).data)
+
+    def my_report(self, request):
+        """GET /api/v1/tenant/assessments/my-report/ — member's own approved assessment reports."""
+        alias, org = _resolve_db_and_org(request)
+        qs = (
+            MemberAssessment.objects.using(alias)
+            .filter(organization=org, user_profile__user=request.user, status='APPROVED')
+            .select_related('branch', 'user_profile', 'conducted_by_trainer', 'recommended_package', 'previous_assessment')
+            .order_by('-reviewed_at', '-created_at')
+        )
+        from .serializers_assessment import MemberAssessmentPortalReportSerializer
+        data = MemberAssessmentPortalReportSerializer(qs, many=True, context={'request': request}).data
+        return Response({'results': data})
 
     # Field name on the request -> model attribute. The studio captures four standardised
     # views; `photo_side` stays accepted so older clients keep working, landing on the right

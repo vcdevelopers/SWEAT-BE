@@ -679,3 +679,71 @@ class AssessmentApiTestCase(TestCase):
         self.assertNotIn('Wedding in 3 months', tv_text)
         self.assertNotIn('Private price objection', tv_text)
         self.assertNotIn('Private follow-up call Friday', tv_text)
+
+    def test_member_portal_my_report_returns_only_own_approved_and_excludes_private_fields(self):
+        """Phase 4A: /my-report/ returns only member's own APPROVED assessments without private staff/budget notes."""
+        from datetime import date
+
+        approved_own = MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            user_profile=self.member_profile,
+            member_name='Member One',
+            target_goal='FAT_LOSS',
+            measured_height_cm=175,
+            measured_weight_kg=80,
+            daily_calorie_target=1950,
+            nutrition_macros={'protein_g': 140, 'carbs_g': 190, 'fat_g': 60, 'hydration_liters': 2.7},
+            nutrition_plan_status='APPROVED',
+            fifteen_day_nutrition_plan={'daily_target': {'calories': 1950}, 'days': [{'day': 1, 'meals': []}]},
+            nutrition_plan_review_notes='Private clinical review note',
+            motivation_why='Feel energetic for wedding',
+            goal_discovery_answers={'preferred_format': 'Studio', 'budget_comfort': 'Private budget'},
+            primary_objection='PRICE',
+            objection_notes='Private objection note',
+            sales_outcome='FOLLOW_UP_SCHEDULED',
+            sales_outcome_notes='Private sales note',
+            reassessment_due_date=date(2027, 1, 15),
+            status='APPROVED',
+        )
+        # Unapproved own assessment (must not appear)
+        MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            user_profile=self.member_profile,
+            member_name='Member One Draft',
+            status='DRAFT',
+        )
+        # Another member's approved assessment (must not appear)
+        MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            user_profile=self.other_profile,
+            member_name='Other Member',
+            status='APPROVED',
+        )
+
+        view = AssessmentSessionViewSet.as_view({'get': 'my_report'})
+        req = self.factory.get('/api/v1/tenant/assessments/my-report/')
+        force_authenticate(req, user=self.member_user)
+        resp = view(req)
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        results = resp.data['results']
+        self.assertEqual(len(results), 1)
+        row = results[0]
+        self.assertEqual(row['id'], str(approved_own.id))
+        self.assertEqual(row['motivation_why'], 'Feel energetic for wedding')
+        self.assertEqual(row['goal_discovery_answers'].get('preferred_format'), 'Studio')
+        self.assertNotIn('budget_comfort', row['goal_discovery_answers'])
+        self.assertIsNotNone(row['fifteen_day_nutrition_plan'])
+        self.assertEqual(str(row['reassessment_due_date']), '2027-01-15')
+        for forbidden_key in (
+            'objection_notes',
+            'objection_guide',
+            'primary_objection',
+            'sales_outcome',
+            'sales_outcome_notes',
+            'nutrition_plan_review_notes',
+            'coach_notes',
+        ):
+            self.assertNotIn(forbidden_key, row)

@@ -604,3 +604,146 @@ class AssessmentApprovalSerializer(serializers.Serializer):
     diet_prescription = serializers.CharField(required=False, allow_blank=True, default='')
     reassessment_interval_weeks = serializers.IntegerField(required=False, default=6)
     send_whatsapp = serializers.BooleanField(required=False, default=False)
+
+
+class MemberAssessmentPortalReportSerializer(serializers.ModelSerializer):
+    """
+    Member-safe assessment report for the Member Portal (Phase 4A).
+    Exposes approved results, goal roadmap, transformation preview, approved 15-day
+    nutrition plan, daily targets, personal commitments, and upcoming reassessment date.
+    Explicitly excludes internal staff/CRM/objection/budget/review-note fields.
+    """
+    assessment_type_display = serializers.CharField(source='get_assessment_type_display', read_only=True)
+    target_goal_display = serializers.CharField(source='get_target_goal_display', read_only=True)
+    branch_name = serializers.SerializerMethodField()
+    conducted_by_name = serializers.SerializerMethodField()
+    vitals = serializers.SerializerMethodField()
+    capability_matrix = serializers.SerializerMethodField()
+    timeline_estimate = serializers.SerializerMethodField()
+    transformation = serializers.SerializerMethodField()
+    fifteen_day_nutrition_plan = serializers.SerializerMethodField()
+    goal_discovery_answers = serializers.SerializerMethodField()
+    recommended_package = serializers.SerializerMethodField()
+
+    class Meta:
+        model = MemberAssessment
+        fields = [
+            'id',
+            'status',
+            'assessment_type',
+            'assessment_type_display',
+            'member_name',
+            'branch_name',
+            'conducted_by_name',
+            'reviewed_at',
+            'created_at',
+            # Fitness assessment results
+            'vitals',
+            'posture_score',
+            'capability_matrix',
+            # Personalized goal roadmap
+            'target_goal',
+            'target_goal_display',
+            'stated_goal_outcome',
+            'weekly_frequency_days',
+            'target_timeline_weeks',
+            'timeline_estimate',
+            # Transformation preview
+            'consent_image_generation',
+            'transformation_status',
+            'transformation',
+            # Daily nutrition targets & approved 15-day plan
+            'dietary_preference',
+            'daily_calorie_target',
+            'nutrition_macros',
+            'nutrition_plan_status',
+            'fifteen_day_nutrition_plan',
+            # Personal fitness commitments
+            'motivation_why',
+            'perceived_barrier',
+            'past_attempts_summary',
+            'goal_discovery_answers',
+            'agreed_first_milestone',
+            'goal_review_date',
+            'recommended_package',
+            # Upcoming reassessment date
+            'reassessment_interval_weeks',
+            'reassessment_due_date',
+        ]
+
+    def get_branch_name(self, obj) -> str:
+        return obj.branch.name if obj.branch_id and obj.branch else ''
+
+    def get_conducted_by_name(self, obj) -> str:
+        u = getattr(obj, 'conducted_by_trainer', None)
+        if not u:
+            return ''
+        return f"{u.first_name or ''} {u.last_name or ''}".strip() or u.email
+
+    def get_vitals(self, obj) -> dict:
+        return {
+            'height_cm': float(obj.measured_height_cm) if obj.measured_height_cm is not None else None,
+            'weight_kg': float(obj.measured_weight_kg) if obj.measured_weight_kg is not None else None,
+            'waist_cm': float(obj.waist_circumference_cm) if obj.waist_circumference_cm is not None else None,
+            'bmi': float(obj.bmi) if obj.bmi is not None else None,
+            'resting_hr_bpm': obj.resting_heart_rate_bpm,
+            'resting_bp': obj.resting_blood_pressure or '',
+        }
+
+    def get_capability_matrix(self, obj) -> dict:
+        return obj.capability_matrix or {}
+
+    def get_timeline_estimate(self, obj):
+        if obj.timeline_snapshot:
+            return obj.timeline_snapshot
+        try:
+            from .services_assessment_timeline import timeline_for_assessment
+            return timeline_for_assessment(obj, getattr(obj, 'previous_assessment', None))
+        except Exception:
+            return None
+
+    def get_transformation(self, obj):
+        if not obj.consent_image_generation:
+            return None
+        payload = dict(obj.transformation_payload or {})
+        milestones = payload.get('milestones')
+        if isinstance(milestones, dict):
+            signed = {}
+            for key, val in milestones.items():
+                if isinstance(val, dict) and val.get('url'):
+                    rel = str(val['url'])
+                    if rel.startswith('/media/'):
+                        rel = rel[len('/media/'):]
+                    elif rel.startswith('media/'):
+                        rel = rel[len('media/'):]
+                    rel = rel.split('?')[0]
+                    signed[key] = {**val, 'url': build_signed_media_url(rel)}
+                else:
+                    signed[key] = val
+            payload['milestones'] = signed
+        return {
+            'status': obj.transformation_status,
+            'generated_at': obj.transformation_generated_at.isoformat() if obj.transformation_generated_at else None,
+            'disclaimer': payload.get('disclaimer') or '',
+            'milestones': payload.get('milestones') or {},
+        }
+
+    def get_fifteen_day_nutrition_plan(self, obj):
+        if obj.nutrition_plan_status != 'APPROVED':
+            return None
+        return obj.fifteen_day_nutrition_plan or None
+
+    def get_goal_discovery_answers(self, obj) -> dict:
+        answers = dict(obj.goal_discovery_answers or {})
+        answers.pop('budget_comfort', None)
+        return answers
+
+    def get_recommended_package(self, obj):
+        pkg = getattr(obj, 'recommended_package', None)
+        if not pkg:
+            return None
+        return {
+            'id': str(pkg.id),
+            'name': pkg.name,
+            'reason': obj.recommendation_reason or '',
+        }

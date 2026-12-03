@@ -245,6 +245,18 @@ class VobizInboundWebhookView(APIView):
                     if not is_dest_member:
                         lead = Lead.objects.filter(phone_normalized__icontains=dest_digits).order_by('-created_at').first()
 
+                # First-contact claim: auto-assign an UNASSIGNED lead to the rep who calls it,
+                # so the lead becomes theirs (and is hidden from other reps by lead visibility rules).
+                if lead and rep_user and not getattr(lead, 'assigned_sales_user_id', None):
+                    lead.assigned_sales_user = rep_user
+                    try:
+                        lead.save(update_fields=['assigned_sales_user', 'updated_at'])
+                    except Exception:
+                        try:
+                            lead.save(update_fields=['assigned_sales_user'])
+                        except Exception:
+                            pass
+
                 session = CallSession.objects.filter(provider_attempt_id=call_uuid).first()
                 if not session:
                     session = CallSession.objects.create(

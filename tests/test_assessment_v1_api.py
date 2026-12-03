@@ -747,3 +747,135 @@ class AssessmentApiTestCase(TestCase):
             'coach_notes',
         ):
             self.assertNotIn(forbidden_key, row)
+
+    def test_commitment_generate_review_staleness_and_privacy(self):
+        """M4-M6: generate -> member 403 -> approve -> paired TV & portal visible -> staleness gates."""
+        from apps.tenant_core.views_assessment import StudioScreenPairingView
+
+        assessment = MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            user_profile=self.member_profile,
+            member_name='Member One',
+            target_goal='FAT_LOSS',
+            motivation_why='have to attend wedding.',
+            perceived_barrier='Time',
+            weekly_frequency_days=3,
+            goal_discovery_answers={'preferred_format': 'Studio', 'time_preference': 'Morning', 'budget_comfort': 'Private'},
+            status='APPROVED',
+        )
+
+        gen_view = AssessmentSessionViewSet.as_view({'post': 'generate_commitment'})
+        rev_view = AssessmentSessionViewSet.as_view({'post': 'review_commitment'})
+        my_view = AssessmentSessionViewSet.as_view({'get': 'my_report'})
+
+        # 1. Coach generates draft -> DRAFT, not yet on TV/Portal
+        req_gen = self.factory.post(f'/api/v1/tenant/assessments/{assessment.id}/commitment/generate/', {}, format='json')
+        force_authenticate(req_gen, user=self.coach)
+        resp_gen = gen_view(req_gen, pk=str(assessment.id))
+        self.assertEqual(resp_gen.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_gen.data['commitment_status'], 'DRAFT')
+
+        assessment.refresh_from_db(using=DB)
+        self.assertIsNone(StudioScreenPairingView._approved_summary(assessment).get('commitment_summary'))
+
+        # 2. Member blocked from review -> 403
+        req_mem = self.factory.post(
+            f'/api/v1/tenant/assessments/{assessment.id}/commitment/review/',
+            {'decision': 'APPROVED'},
+            format='json',
+        )
+        force_authenticate(req_mem, user=self.member_user)
+        resp_mem = rev_view(req_mem, pk=str(assessment.id))
+        self.assertEqual(resp_mem.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 3. Coach approves -> APPROVED on Paired TV and Member Portal
+        req_ok = self.factory.post(
+            f'/api/v1/tenant/assessments/{assessment.id}/commitment/review/',
+            {'decision': 'APPROVED'},
+            format='json',
+        )
+        force_authenticate(req_ok, user=self.coach)
+        resp_ok = rev_view(req_ok, pk=str(assessment.id))
+        self.assertEqual(resp_ok.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_ok.data['commitment_status'], 'APPROVED')
+
+        assessment.refresh_from_db(using=DB)
+        tv = StudioScreenPairingView._approved_summary(assessment)
+        self.assertEqual(tv['commitment_status'], 'APPROVED')
+        self.assertIsNotNone(tv['commitment_summary'])
+        self.assertNotIn('budget_comfort', str(tv['commitment_summary']))
+
+        req_my = self.factory.get('/api/v1/tenant/assessments/my-report/')
+        force_authenticate(req_my, user=self.member_user)
+        resp_my = my_view(req_my)
+        self.assertEqual(resp_my.data['results'][0]['commitment_status'], 'APPROVED')
+        self.assertIsNotNone(resp_my.data['results'][0]['commitment_summary'])
+
+        # 4. Mutate weekly_frequency_days -> STALE, hidden from TV/Portal, approval blocked
+        MemberAssessment.objects.using(DB).filter(pk=assessment.pk).update(weekly_frequency_days=5)
+        assessment.refresh_from_db(using=DB)
+        tv_stale = StudioScreenPairingView._approved_summary(assessment)
+        self.assertEqual(tv_stale['commitment_status'], 'STALE')
+        self.assertIsNone(tv_stale['commitment_summary'])
+
+        req_stale = self.factory.post(
+            f'/api/v1/tenant/assessments/{assessment.id}/commitment/review/',
+            {'decision': 'APPROVED'},
+            format='json',
+        )
+        force_authenticate(req_stale, user=self.coach)
+        resp_stale = rev_view(req_stale, pk=str(assessment.id))
+        self.assertEqual(resp_stale.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_commitment_presentation_event_is_idempotent_and_does_not_mutate_lead_status(self):
+        """M8: commitment presentation tracking logs 1 LeadActivity and never mutates Lead status or creates tasks."""
+        from apps.tenant_core.models_crm import Lead, LeadActivity, SalesFollowupTask
+
+        lead = Lead.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            first_name='Lead',
+            last_name='Viewer',
+            phone_normalized='+919811223344',
+            current_status='TRIAL_ATTENDED',
+        )
+        assessment = MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            lead=lead,
+            member_name='Lead Viewer',
+            status='APPROVED',
+        )
+        view = AssessmentSessionViewSet.as_view({'post': 'commitment_event'})
+
+        # Member blocked -> 403
+        req_mem = self.factory.post(
+            f'/api/v1/tenant/assessments/{assessment.id}/commitment/event/',
+            {'event_type': 'COMMITMENT_PRESENTED'},
+            format='json',
+        )
+        force_authenticate(req_mem, user=self.member_user)
+        self.assertEqual(view(req_mem, pk=str(assessment.id)).status_code, status.HTTP_403_FORBIDDEN)
+
+        # Staff logs twice -> idempotent single LeadActivity, Lead status untouched, 0 SalesFollowupTask
+        for _ in range(2):
+            req = self.factory.post(
+                f'/api/v1/tenant/assessments/{assessment.id}/commitment/event/',
+                {'event_type': 'COMMITMENT_PRESENTED', 'note': 'Presented on Studio TV'},
+                format='json',
+            )
+            force_authenticate(req, user=self.coach)
+            resp = view(req, pk=str(assessment.id))
+            self.assertEqual(resp.status_code, status.HTTP_200_OK)
+            self.assertTrue(resp.data['recorded'])
+
+        lead.refresh_from_db(using=DB)
+        self.assertEqual(lead.current_status, 'TRIAL_ATTENDED')
+        self.assertEqual(
+            LeadActivity.objects.using(DB)
+            .filter(external_reference=f'assessment_commitment_event:{assessment.id}:COMMITMENT_PRESENTED')
+            .count(),
+            1,
+        )
+        self.assertEqual(SalesFollowupTask.objects.using(DB).filter(lead=lead).count(), 0)

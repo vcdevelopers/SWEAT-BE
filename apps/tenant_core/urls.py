@@ -442,6 +442,9 @@ urlpatterns = [
     path('assessments/<uuid:pk>/nutrition/review/', AssessmentSessionViewSet.as_view({'post': 'review_nutrition'}), name='assessment-nutrition-review'),
     path('assessments/<uuid:pk>/nutrition/lifecycle/', AssessmentSessionViewSet.as_view({'post': 'nutrition_lifecycle'}), name='assessment-nutrition-lifecycle'),
     path('assessments/<uuid:pk>/sales-outcome/', AssessmentSessionViewSet.as_view({'post': 'sales_outcome'}), name='assessment-sales-outcome'),
+    path('assessments/<uuid:pk>/commitment/generate/', AssessmentSessionViewSet.as_view({'post': 'generate_commitment'}), name='assessment-commitment-generate'),
+    path('assessments/<uuid:pk>/commitment/review/', AssessmentSessionViewSet.as_view({'post': 'review_commitment'}), name='assessment-commitment-review'),
+    path('assessments/<uuid:pk>/commitment/event/', AssessmentSessionViewSet.as_view({'post': 'commitment_event'}), name='assessment-commitment-event'),
     path('assessments/<uuid:pk>/approve-and-send/', AssessmentSessionViewSet.as_view({'post': 'approve_and_send'}), name='assessment-approve'),
     path('assessments/pair/', StudioScreenPairingView.as_view(), name='assessment-pair'),
 

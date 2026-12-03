@@ -458,6 +458,25 @@ class MemberAssessment(models.Model):
     sales_followup_date = models.DateField(null=True, blank=True)
     sales_followup_task_id = models.UUIDField(null=True, blank=True)
 
+    # =========================================================================
+    # PHASE 4 ENHANCEMENT: PERSONALIZED TRANSFORMATION COMMITMENT ENGINE
+    # =========================================================================
+    COMMITMENT_STATUS_CHOICES = [
+        ('NOT_GENERATED', 'Not generated'),
+        ('DRAFT', 'Draft (Pending review)'),
+        ('APPROVED', 'Approved for sharing'),
+        ('STALE', 'Stale (Source facts changed; regenerate required)'),
+    ]
+
+    commitment_status = models.CharField(
+        max_length=20, choices=COMMITMENT_STATUS_CHOICES, default='NOT_GENERATED', db_index=True
+    )
+    commitment_summary = models.JSONField(default=dict, blank=True)
+    commitment_reviewed_by = models.ForeignKey(
+        TenantUser, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    commitment_reviewed_at = models.DateTimeField(null=True, blank=True)
+
     # Consents (Section 16 - Opt-in defaults to False)
     consent_body_measurements = models.BooleanField(default=False)
     consent_movement_photos = models.BooleanField(default=False)

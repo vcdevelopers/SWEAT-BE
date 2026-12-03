@@ -214,3 +214,49 @@ def record_sales_outcome(
         assessment.save(using=db_alias, update_fields=update_fields)
 
     return assessment
+
+
+COMMITMENT_PRESENTATION_EVENTS = (
+    'COMMITMENT_PRESENTED',
+    'MEMBERSHIP_EXPLORED',
+    'CONSULTATION_REQUESTED',
+    'START_DATE_DISCUSSED',
+)
+
+
+def record_commitment_presentation(
+    assessment: MemberAssessment,
+    *,
+    actor_user,
+    event_type: str,
+    note: str = '',
+    db_alias: str = 'default',
+) -> Dict[str, Any]:
+    """
+    Logs an idempotent CRM LeadActivity for commitment presentation events without
+    mutating Lead.current_status, creating SalesFollowupTask, or marking conversion.
+    """
+    if event_type not in COMMITMENT_PRESENTATION_EVENTS:
+        raise ValueError(f'Unsupported commitment presentation event: {event_type}')
+
+    lead = assessment.lead
+    if lead is None:
+        return {'recorded': False, 'event_type': event_type, 'reason': 'No CRM lead linked'}
+
+    ext_ref = f'assessment_commitment_event:{assessment.id}:{event_type}'
+    now = timezone.now()
+    note_text = (note or '').strip() or f'Assessment commitment event: {event_type}'
+    with transaction.atomic(using=db_alias):
+        existing = LeadActivity.objects.using(db_alias).filter(external_reference=ext_ref).first()
+        if existing:
+            return {'recorded': True, 'idempotent': True, 'event_type': event_type, 'activity_id': str(existing.id)}
+        act = LeadActivity.objects.using(db_alias).create(
+            lead=lead,
+            activity_type='MEETING',
+            outcome=event_type,
+            notes=note_text,
+            performed_by_user=actor_user,
+            activity_at=now,
+            external_reference=ext_ref,
+        )
+    return {'recorded': True, 'idempotent': False, 'event_type': event_type, 'activity_id': str(act.id)}

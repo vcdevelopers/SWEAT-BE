@@ -153,7 +153,10 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         'generate_nutrition': 'performance.assessments.edit',
         'nutrition_lifecycle': 'performance.assessments.edit',
         'sales_outcome': 'performance.assessments.edit',
+        'generate_commitment': 'performance.assessments.edit',
+        'commitment_event': 'performance.assessments.edit',
         'review_nutrition': 'performance.assessments.approve',
+        'review_commitment': 'performance.assessments.approve',
         'approve_and_send': 'performance.assessments.approve',
     }
     parser_classes = [MultiPartParser, FormParser, JSONParser]
@@ -1258,6 +1261,90 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         )
         return Response(MemberAssessmentDetailSerializer(updated, context={'request': request}).data)
 
+    def generate_commitment(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/commitment/generate/ — generates deterministic or AI-polished draft."""
+        if getattr(request.user, 'user_type', None) == 'MEMBER' and not getattr(request.user, 'is_staff', False):
+            return Response({'error': 'Only staff may generate commitment summaries.'}, status=status.HTTP_403_FORBIDDEN)
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        use_ai = bool(request.data.get('use_ai', False))
+        from .services_assessment_commitment import generate_commitment_draft
+        updated = generate_commitment_draft(assessment, db_alias=alias, use_ai=use_ai)
+        return Response(MemberAssessmentDetailSerializer(updated, context={'request': request}).data)
+
+    def commitment_event(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/commitment/event/ — idempotent presentation tracking (no lead status change)."""
+        if getattr(request.user, 'user_type', None) == 'MEMBER' and not getattr(request.user, 'is_staff', False):
+            return Response({'error': 'Only staff may record commitment presentation events.'}, status=status.HTTP_403_FORBIDDEN)
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        from .serializers_assessment import CommitmentPresentationEventSerializer
+        from .services_assessment_sales import record_commitment_presentation
+        ser = CommitmentPresentationEventSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        val = ser.validated_data
+        result = record_commitment_presentation(
+            assessment,
+            actor_user=request.user,
+            event_type=val['event_type'],
+            note=val.get('note', ''),
+            db_alias=alias,
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+    def review_commitment(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/commitment/review/ — staff review & approval."""
+        if getattr(request.user, 'user_type', None) == 'MEMBER' and not getattr(request.user, 'is_staff', False):
+            return Response({'error': 'Only staff may review commitment summaries.'}, status=status.HTTP_403_FORBIDDEN)
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        from .serializers_assessment import CommitmentReviewSerializer
+        from .services_assessment_commitment import (
+            approve_commitment_summary,
+            validate_commitment_summary,
+        )
+        ser = CommitmentReviewSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        val = ser.validated_data
+        overrides = {
+            k: val[k]
+            for k in ('personalized_headline', 'personal_why_message', 'transformation_vision_message')
+            if val.get(k)
+        }
+        if val['decision'] == 'APPROVED':
+            try:
+                updated = approve_commitment_summary(
+                    assessment,
+                    reviewer_user=request.user,
+                    overrides=overrides or None,
+                    db_alias=alias,
+                )
+            except ValueError as exc:
+                return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(MemberAssessmentDetailSerializer(updated, context={'request': request}).data)
+
+        # DRAFT decision: apply overrides if any and keep status DRAFT
+        summary = dict(assessment.commitment_summary or {})
+        if not summary:
+            return Response({'error': 'Generate a commitment draft first.'}, status=status.HTTP_400_BAD_REQUEST)
+        if overrides.get('personalized_headline'):
+            summary['personalized_headline'] = overrides['personalized_headline'].strip()
+        if overrides.get('personal_why_message'):
+            summary['personal_why'] = {**dict(summary.get('personal_why') or {}), 'message': overrides['personal_why_message'].strip()}
+        if overrides.get('transformation_vision_message'):
+            summary['transformation_vision'] = {
+                **dict(summary.get('transformation_vision') or {}),
+                'message': overrides['transformation_vision_message'].strip(),
+            }
+        try:
+            validate_commitment_summary(summary)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        assessment.commitment_summary = summary
+        assessment.commitment_status = 'DRAFT'
+        assessment.save(using=alias, update_fields=['commitment_summary', 'commitment_status', 'updated_at'])
+        return Response(MemberAssessmentDetailSerializer(assessment, context={'request': request}).data)
+
 
 class AssessmentProgressionViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
@@ -1379,6 +1466,11 @@ class StudioScreenPairingView(APIView):
                 'disclaimer': plan_data.get('disclaimer') or '',
             }
 
+        from .services_assessment_commitment import get_effective_commitment_status
+        _db_alias = getattr(getattr(assessment, '_state', None), 'db', None) or 'default'
+        commitment_status = get_effective_commitment_status(assessment, db_alias=_db_alias)
+        commitment_summary = assessment.commitment_summary if commitment_status == 'APPROVED' else None
+
         return {
             'id': str(assessment.id), 'status': assessment.status, 'member_name': assessment.member_name,
             'is_approved': True, 'connected': True, 'target_goal': assessment.get_target_goal_display(),
@@ -1386,6 +1478,8 @@ class StudioScreenPairingView(APIView):
             'timeline_months': assessment.target_timeline_months,
             'timeline_estimate': approved_timeline,
             'nutrition_summary': nutrition_summary,
+            'commitment_status': commitment_status,
+            'commitment_summary': commitment_summary,
             'posture_score': float(assessment.posture_score or 0),
             'capability_matrix': assessment.capability_matrix or {},
             'recommended_package': {

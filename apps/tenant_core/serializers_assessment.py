@@ -142,6 +142,8 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
     nutrition_plan_reviewed_by_name = serializers.SerializerMethodField()
     objection_guide = serializers.SerializerMethodField()
     sales_outcome_recorded_by_name = serializers.SerializerMethodField()
+    commitment_status = serializers.SerializerMethodField()
+    commitment_reviewed_by_name = serializers.SerializerMethodField()
     medical_clearance_document_url = serializers.SerializerMethodField()
     medical_clearance_updated_by_name = serializers.SerializerMethodField()
     photos = serializers.SerializerMethodField()
@@ -257,6 +259,11 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
             'sales_outcome_recorded_at',
             'sales_followup_date',
             'sales_followup_task_id',
+            # Phase 4 Enhancement: Commitment Engine
+            'commitment_status',
+            'commitment_summary',
+            'commitment_reviewed_by_name',
+            'commitment_reviewed_at',
             # Media
             'photos',
             'photo_front_url',
@@ -346,6 +353,17 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
 
     def get_sales_outcome_recorded_by_name(self, obj) -> str:
         u = getattr(obj, 'sales_outcome_recorded_by', None)
+        if not u:
+            return ''
+        return f"{u.first_name} {u.last_name}".strip() or u.email
+
+    def get_commitment_status(self, obj) -> str:
+        from .services_assessment_commitment import get_effective_commitment_status
+        db_alias = getattr(getattr(obj, '_state', None), 'db', None) or 'default'
+        return get_effective_commitment_status(obj, db_alias=db_alias)
+
+    def get_commitment_reviewed_by_name(self, obj) -> str:
+        u = getattr(obj, 'commitment_reviewed_by', None)
         if not u:
             return ''
         return f"{u.first_name} {u.last_name}".strip() or u.email
@@ -624,6 +642,8 @@ class MemberAssessmentPortalReportSerializer(serializers.ModelSerializer):
     fifteen_day_nutrition_plan = serializers.SerializerMethodField()
     goal_discovery_answers = serializers.SerializerMethodField()
     recommended_package = serializers.SerializerMethodField()
+    commitment_status = serializers.SerializerMethodField()
+    commitment_summary = serializers.SerializerMethodField()
 
     class Meta:
         model = MemberAssessment
@@ -669,6 +689,9 @@ class MemberAssessmentPortalReportSerializer(serializers.ModelSerializer):
             # Upcoming reassessment date
             'reassessment_interval_weeks',
             'reassessment_due_date',
+            # Phase 4 Enhancement: Approved commitment summary
+            'commitment_status',
+            'commitment_summary',
         ]
 
     def get_branch_name(self, obj) -> str:
@@ -747,3 +770,32 @@ class MemberAssessmentPortalReportSerializer(serializers.ModelSerializer):
             'name': pkg.name,
             'reason': obj.recommendation_reason or '',
         }
+
+    def get_commitment_status(self, obj) -> str:
+        from .services_assessment_commitment import get_effective_commitment_status
+        db_alias = getattr(getattr(obj, '_state', None), 'db', None) or 'default'
+        return get_effective_commitment_status(obj, db_alias=db_alias)
+
+    def get_commitment_summary(self, obj):
+        if self.get_commitment_status(obj) != 'APPROVED':
+            return None
+        return obj.commitment_summary or None
+
+
+class CommitmentReviewSerializer(serializers.Serializer):
+    decision = serializers.ChoiceField(choices=['APPROVED', 'DRAFT'])
+    personalized_headline = serializers.CharField(required=False, allow_blank=True, max_length=240)
+    personal_why_message = serializers.CharField(required=False, allow_blank=True, max_length=800)
+    transformation_vision_message = serializers.CharField(required=False, allow_blank=True, max_length=800)
+
+
+class CommitmentPresentationEventSerializer(serializers.Serializer):
+    event_type = serializers.ChoiceField(
+        choices=[
+            'COMMITMENT_PRESENTED',
+            'MEMBERSHIP_EXPLORED',
+            'CONSULTATION_REQUESTED',
+            'START_DATE_DISCUSSED',
+        ]
+    )
+    note = serializers.CharField(required=False, allow_blank=True, default='', max_length=500)

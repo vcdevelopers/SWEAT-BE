@@ -6485,6 +6485,7 @@ class MobileMembershipActionsView(APIView):
             'parq_completed_at': active_m.parq_completed_at.isoformat() if active_m.parq_completed_at else None,
         }
 
+        upgrade_options = []  # TEMP 2026-12-03: upgrade hidden from app (remove to re-enable)
         return Response({
             'has_membership': True,
             'active_membership': active_membership_data,
@@ -6828,6 +6829,13 @@ class MobileMembershipUpgradeView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
+        # TEMPORARY 2026-12-03: self-service membership upgrade disabled from the app
+        # (per management, until upgrade is removed from the app). Remove this block to re-enable.
+        return Response(
+            {'detail': 'Membership upgrades are temporarily unavailable in the app. Please contact the studio.',
+             'code': 'UPGRADE_TEMPORARILY_DISABLED'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
         user = request.user
         alias, _ = _resolve_mobile_tenant_and_db(request)
         if not alias:

@@ -21,12 +21,14 @@ from typing import Any, Dict, Optional, Set
 logger = logging.getLogger(__name__)
 
 PERM_VIEW_PHONE_NUMBER = 'core.privacy.view_phone_number'
+PERM_VIEW_EMAIL = 'core.privacy.view_email'
 
 # Extensible sensitive-field registry: map logical sensitive field keys to
 # canonical Permission Matrix codes. New sensitive fields (e.g. email, address)
 # can be added here without rebuilding authorization logic.
 SENSITIVE_FIELD_PERMISSIONS: Dict[str, str] = {
     'phone_number': PERM_VIEW_PHONE_NUMBER,
+    'email': PERM_VIEW_EMAIL,
 }
 
 SENSITIVE_PERMISSION_CODES: frozenset = frozenset(SENSITIVE_FIELD_PERMISSIONS.values())
@@ -273,6 +275,40 @@ def mask_phone_if_restricted(
     ):
         return raw_str
     return mask_phone_number(raw_str)
+
+
+MASKED_EMAIL_PLACEHOLDER = 'Email hidden'
+
+
+def mask_email_address(raw_email):
+    val = str(raw_email or '').strip()
+    if not val:
+        return ''
+    if '@' not in val:
+        return MASKED_EMAIL_PLACEHOLDER
+    local, _, domain = val.partition('@')
+    local_masked = (local[0] + '***') if local else '***'
+    if '.' in domain:
+        dname, _, dtld = domain.rpartition('.')
+        domain_masked = ((dname[0] if dname else '') + '***.' + dtld)
+    else:
+        domain_masked = (domain[0] if domain else '') + '***'
+    return local_masked + '@' + domain_masked
+
+
+def can_view_email(request, target_user_id=None, user=None, db_alias=None):
+    return can_view_sensitive_field(request, 'email', target_user_id=target_user_id, user=user, db_alias=db_alias)
+
+
+def mask_email_if_restricted(request, raw_email, target_user_id=None, user=None, db_alias=None):
+    if not raw_email:
+        return ''
+    raw_str = str(raw_email).strip()
+    if not raw_str:
+        return ''
+    if can_view_email(request=request, target_user_id=target_user_id, user=user, db_alias=db_alias):
+        return raw_str
+    return mask_email_address(raw_str)
 
 
 def mask_communication_identifier(request, channel: Optional[str], value: Optional[str]) -> str:

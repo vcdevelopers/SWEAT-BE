@@ -1,4 +1,4 @@
-from .security_utils import mask_phone_if_restricted
+from .security_utils import mask_phone_if_restricted, mask_email_if_restricted
 """
 apps/tenant_core/serializers_crm.py — DRF Serializers for Layer 2 Module B: CRM, Leads, Trials & Sales
 """
@@ -163,8 +163,10 @@ class LeadSerializer(serializers.ModelSerializer):
             data['gst_number'] = None
             data['pan_number'] = None
         # Provide convenient frontend aliases
-        data['email'] = instance.email_normalized
         req = self.context.get('request')
+        data['email'] = mask_email_if_restricted(req, instance.email_normalized)
+        if 'email_normalized' in data:
+            data['email_normalized'] = mask_email_if_restricted(req, data['email_normalized'])
         raw_p = instance.phone_normalized
         data['phone'] = mask_phone_if_restricted(req, raw_p)
         if 'phone_normalized' in data:

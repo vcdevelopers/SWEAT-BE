@@ -1,4 +1,4 @@
-from .security_utils import mask_phone_if_restricted, get_user_role_codes
+from .security_utils import mask_phone_if_restricted, get_user_role_codes, mask_email_if_restricted
 """
 apps/tenant_core/views_members.py — Comprehensive Production ViewSet for Members, Member Directory, Member 360 & Lifecycle Actions
 
@@ -506,7 +506,13 @@ def serialize_member(profile: UserProfile, alias: str = 'default', compact: bool
             user=requesting_user,
             db_alias=alias,
         ),
-        'email': getattr(user, 'email', '') or '',
+        'email': mask_email_if_restricted(
+            request,
+            getattr(user, 'email', '') or '',
+            target_user_id=getattr(user, 'id', None),
+            user=requesting_user,
+            db_alias=alias,
+        ),
         'alternate_email': (profile.address_json or {}).get('alternate_email') if profile.address_json else None,
         'avatar_url': getattr(user, 'avatar_url', '') or (profile.address_json or {}).get('avatar_url', '') or '',
         'gender': profile.gender or 'M',

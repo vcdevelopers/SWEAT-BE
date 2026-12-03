@@ -3088,7 +3088,7 @@ class MobileMyBookingsView(APIView):
                 'duration_minutes': template.default_duration_minutes if template else 50,
                 'trainer_name': trainer_name,
                 'booked_at': b.booked_at.isoformat() if b.booked_at else None,
-                'can_reschedule': False,  # TEMP 2026-12-03: rescheduling disabled from backend (remove to re-enable)
+                'can_reschedule': False,  # rescheduling disabled from the app (permanent, by design)
                 'can_cancel': (b.status in ['CONFIRMED', 'RESERVED']),
                 'cancellation_cutoff_hours': cutoff_hours,
                 'rescheduling_cutoff_hours': reschedule_cutoff_hours,
@@ -3313,10 +3313,10 @@ class MobileRescheduleBookingView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, booking_id):
-        # TEMPORARY 2026-12-03: rescheduling disabled from the backend while the app
-        # reschedule flow is being fixed. Remove this block to re-enable.
+        # Rescheduling from the app is disabled by design (permanent) — members change
+        # their bookings through the studio, not the app.
         return Response(
-            {'detail': 'Rescheduling is temporarily unavailable. Please contact the studio to change your booking.',
+            {'detail': 'Rescheduling is not available in the app. Please contact the studio to change your booking.',
              'code': 'RESCHEDULE_TEMPORARILY_DISABLED'},
             status=status.HTTP_400_BAD_REQUEST,
         )
@@ -6485,7 +6485,7 @@ class MobileMembershipActionsView(APIView):
             'parq_completed_at': active_m.parq_completed_at.isoformat() if active_m.parq_completed_at else None,
         }
 
-        upgrade_options = []  # TEMP 2026-12-03: upgrade hidden from app (remove to re-enable)
+        upgrade_options = []  # upgrade hidden from the app (permanent, by design)
         return Response({
             'has_membership': True,
             'active_membership': active_membership_data,
@@ -6829,10 +6829,10 @@ class MobileMembershipUpgradeView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        # TEMPORARY 2026-12-03: self-service membership upgrade disabled from the app
-        # (per management, until upgrade is removed from the app). Remove this block to re-enable.
+        # Self-service membership upgrade is disabled from the app by design (permanent, per
+        # management) — upgrades are handled by the studio.
         return Response(
-            {'detail': 'Membership upgrades are temporarily unavailable in the app. Please contact the studio.',
+            {'detail': 'Membership upgrades are not available in the app. Please contact the studio.',
              'code': 'UPGRADE_TEMPORARILY_DISABLED'},
             status=status.HTTP_400_BAD_REQUEST,
         )

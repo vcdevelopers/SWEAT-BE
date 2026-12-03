@@ -879,3 +879,182 @@ class AssessmentApiTestCase(TestCase):
             1,
         )
         self.assertEqual(SalesFollowupTask.objects.using(DB).filter(lead=lead).count(), 0)
+
+    def _create_catalog_pair(self):
+        from django.utils import timezone
+        from apps.tenant_core.models_catalog import (
+            Package,
+            PackageEntitlementDefinition,
+            PackagePrice,
+            PackageVersion,
+            Program,
+            ProgramCategory,
+        )
+
+        cat = ProgramCategory.objects.using(DB).create(
+            organization=self.org,
+            code=f'CAT-{uuid.uuid4().hex[:4]}',
+            name='Pilates',
+            status='ACTIVE',
+        )
+        prog = Program.objects.using(DB).create(
+            organization=self.org,
+            category=cat,
+            code=f'PRG-{uuid.uuid4().hex[:4]}',
+            name='Reformer Pilates',
+            delivery_mode='GROUP_CLASS',
+            status='ACTIVE',
+        )
+        pkg_a = Package.objects.using(DB).create(
+            organization=self.org,
+            program=prog,
+            code=f'PKA-{uuid.uuid4().hex[:4]}',
+            name='Reformer 3-Month Club',
+            status='ACTIVE',
+        )
+        ver_a = PackageVersion.objects.using(DB).create(
+            package=pkg_a,
+            version_number=1,
+            name_snapshot='Reformer 3-Month Club',
+            duration_value=3,
+            duration_unit='MONTH',
+            total_days=90,
+            validity_days=90,
+            effective_from=timezone.now(),
+            status='ACTIVE',
+            created_by_user=self.coach,
+        )
+        PackagePrice.objects.using(DB).create(
+            package_version=ver_a,
+            branch=self.branch,
+            base_price=Decimal('14000.00'),
+            effective_from=timezone.now(),
+            status='ACTIVE',
+            created_by_user=self.coach,
+        )
+        PackageEntitlementDefinition.objects.using(DB).create(
+            package_version=ver_a,
+            entitlement_type='CLASS_SESSION',
+            allocated_units=Decimal('36'),
+            status='ACTIVE',
+        )
+
+        pkg_b = Package.objects.using(DB).create(
+            organization=self.org,
+            program=prog,
+            code=f'PKB-{uuid.uuid4().hex[:4]}',
+            name='Starter 30-Day Pass',
+            status='ACTIVE',
+        )
+        ver_b = PackageVersion.objects.using(DB).create(
+            package=pkg_b,
+            version_number=1,
+            name_snapshot='Starter 30-Day Pass',
+            duration_value=1,
+            duration_unit='MONTH',
+            total_days=30,
+            validity_days=30,
+            effective_from=timezone.now(),
+            status='ACTIVE',
+            created_by_user=self.coach,
+        )
+        PackagePrice.objects.using(DB).create(
+            package_version=ver_b,
+            branch=None,
+            base_price=Decimal('5500.00'),
+            effective_from=timezone.now(),
+            status='ACTIVE',
+            created_by_user=self.coach,
+        )
+        PackageEntitlementDefinition.objects.using(DB).create(
+            package_version=ver_b,
+            entitlement_type='CLASS_SESSION',
+            allocated_units=Decimal('12'),
+            status='ACTIVE',
+        )
+        return pkg_a, pkg_b
+
+    def test_recommendations_endpoint_strips_staff_details_for_member(self):
+        self._create_catalog_pair()
+        assessment = MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            member_profile=self.member_profile,
+            member_name='Test Member',
+            target_goal='POSTURE_ALIGNMENT',
+            preferred_training_style='PILATES',
+            weekly_frequency_days=3,
+            target_timeline_months=3,
+            status='DRAFT',
+        )
+        view = AssessmentSessionViewSet.as_view({'get': 'recommendations'})
+
+        req_staff = self.factory.get(f'/api/v1/tenant/assessments/{assessment.id}/recommendations/')
+        force_authenticate(req_staff, user=self.coach)
+        resp_staff = view(req_staff, pk=str(assessment.id))
+        self.assertEqual(resp_staff.status_code, status.HTTP_200_OK)
+        self.assertGreaterEqual(len(resp_staff.data['recommendations']), 1)
+        self.assertIn('staff_details', resp_staff.data['recommendations'][0])
+
+        req_member = self.factory.get(f'/api/v1/tenant/assessments/{assessment.id}/recommendations/')
+        force_authenticate(req_member, user=self.member_user)
+        resp_member = view(req_member, pk=str(assessment.id))
+        self.assertEqual(resp_member.status_code, status.HTTP_200_OK)
+        self.assertNotIn('staff_details', resp_member.data['recommendations'][0])
+
+    def test_select_package_manual_preservation_and_approval_eligibility_guard(self):
+        pkg_a, pkg_b = self._create_catalog_pair()
+        assessment = MemberAssessment.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            member_profile=self.member_profile,
+            member_name='Coach Select Member',
+            target_goal='POSTURE_ALIGNMENT',
+            preferred_training_style='PILATES',
+            weekly_frequency_days=3,
+            target_timeline_months=3,
+            recommended_package=pkg_a,
+            commitment_status='GENERATED',
+            status='DRAFT',
+        )
+
+        sel_view = AssessmentSessionViewSet.as_view({'post': 'select_package'})
+        req_sel = self.factory.post(
+            f'/api/v1/tenant/assessments/{assessment.id}/select-package/',
+            {'mode': 'MANUAL', 'package_id': str(pkg_b.id), 'selection_reason': 'Member wants 30-day start'},
+            format='json',
+        )
+        force_authenticate(req_sel, user=self.coach)
+        resp_sel = sel_view(req_sel, pk=str(assessment.id))
+        self.assertEqual(resp_sel.status_code, status.HTTP_200_OK)
+        assessment.refresh_from_db(using=DB)
+        self.assertEqual(assessment.package_recommendation_mode, 'MANUAL')
+        self.assertEqual(assessment.recommended_package_id, pkg_b.id)
+        self.assertEqual(assessment.commitment_status, 'STALE')
+
+        # Unrelated PATCH must preserve MANUAL package selection
+        patch_view = AssessmentSessionViewSet.as_view({'patch': 'partial_update'})
+        req_patch = self.factory.patch(
+            f'/api/v1/tenant/assessments/{assessment.id}/',
+            {'weekly_frequency_days': 4},
+            format='json',
+        )
+        force_authenticate(req_patch, user=self.coach)
+        resp_patch = patch_view(req_patch, pk=str(assessment.id))
+        self.assertEqual(resp_patch.status_code, status.HTTP_200_OK)
+        assessment.refresh_from_db(using=DB)
+        self.assertEqual(assessment.recommended_package_id, pkg_b.id)
+        self.assertEqual(assessment.package_recommendation_mode, 'MANUAL')
+
+        # Making selected package inactive blocks approve_and_send
+        pkg_b.status = 'INACTIVE'
+        pkg_b.save(using=DB, update_fields=['status'])
+        approve_view = AssessmentSessionViewSet.as_view({'post': 'approve_and_send'})
+        req_app = self.factory.post(
+            f'/api/v1/tenant/assessments/{assessment.id}/approve-and-send/',
+            {'coach_notes': 'Ready'},
+            format='json',
+        )
+        force_authenticate(req_app, user=self.coach)
+        resp_app = approve_view(req_app, pk=str(assessment.id))
+        self.assertEqual(resp_app.status_code, status.HTTP_400_BAD_REQUEST)

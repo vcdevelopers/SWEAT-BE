@@ -313,6 +313,22 @@ class MemberAssessment(models.Model):
     recommendation_reason = models.TextField(null=True, blank=True)
     alternative_packages_payload = models.JSONField(default=list, blank=True)
 
+    # Recommendation Engine (R2-R5): override preservation & versioned snapshot
+    PACKAGE_RECOMMENDATION_MODE_CHOICES = [
+        ('AUTO', 'Automatic recommendation'),
+        ('MANUAL', 'Manual coach selection'),
+        ('NONE', 'No package selected'),
+    ]
+    package_recommendation_mode = models.CharField(
+        max_length=16, choices=PACKAGE_RECOMMENDATION_MODE_CHOICES, default='AUTO'
+    )
+    package_selected_by = models.ForeignKey(
+        TenantUser, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    package_selected_at = models.DateTimeField(null=True, blank=True)
+    package_selection_reason = models.TextField(blank=True, default='')
+    package_recommendation_snapshot = models.JSONField(default=dict, blank=True)
+
     # Transformation Milestones (Shown on Studio TV display only after approval)
     month_1_image_url = models.CharField(max_length=500, null=True, blank=True)
     month_2_image_url = models.CharField(max_length=500, null=True, blank=True)

@@ -142,6 +142,7 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         'test_library': 'performance.assessments.view',
         'estimate_timeline': 'performance.assessments.view',
         'food_search': 'performance.assessments.view',
+        'recommendations': 'performance.assessments.view',
         'transformation_status_view': 'performance.assessments.view',
         'transformation': 'performance.assessments.edit',
         'create': 'performance.assessments.create',
@@ -153,6 +154,7 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         'generate_nutrition': 'performance.assessments.edit',
         'nutrition_lifecycle': 'performance.assessments.edit',
         'sales_outcome': 'performance.assessments.edit',
+        'select_package': 'performance.assessments.edit',
         'generate_commitment': 'performance.assessments.edit',
         'commitment_event': 'performance.assessments.edit',
         'review_nutrition': 'performance.assessments.approve',
@@ -440,17 +442,44 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             rmr, tdee, target_cal, macros = plan['rmr_kcal'], plan['tdee_kcal'], plan['daily_calorie_target'], plan['macros']
 
         func_tests = val.get('functional_tests_payload') or {}
+        cap_matrix = AssessmentEngineService.calculate_capability_matrix(func_tests)
         timeline_m = int(val.get('target_timeline_months', 3))
         freq = int(val.get('weekly_frequency_days', 3))
+        from .services_assessment_recommendation import (
+            _snapshot_from_result,
+            check_package_eligibility,
+        )
+
         match_res = AssessmentEngineService.match_system_packages(
-            organization=org, branch=branch, goal=goal, timeline_months=timeline_m, weekly_frequency=freq, db_alias=alias
+            organization=org, branch=branch, goal=goal, timeline_months=timeline_m, weekly_frequency=freq,
+            preferred_training_style=val.get('preferred_training_style', 'PILATES'),
+            screening_outcome=gate_res.get('screening_outcome', 'CLEARED'),
+            training_experience=val.get('training_experience', 'BEGINNER'),
+            perceived_barrier=val.get('perceived_barrier', ''),
+            member_confidence_score=val.get('member_confidence_score'),
+            readiness_stage=val.get('readiness_stage', ''),
+            capability_matrix=cap_matrix,
+            goal_discovery_answers=val.get('goal_discovery_answers') or {},
+            db_alias=alias,
         )
         rec_pkg = match_res.get('recommended_package')
         rec_ver = match_res.get('recommended_package_version')
+        rec_reason = match_res.get('recommendation_reason')
+        pkg_mode = 'AUTO' if rec_pkg else 'NONE'
+        pkg_selected_by = None
+        pkg_selected_at = None
         if val.get('package_id'):
-            custom_pkg = Package.objects.using(alias).filter(id=val['package_id']).first()
-            if custom_pkg:
-                rec_pkg, rec_ver = custom_pkg, custom_pkg.get_active_version()
+            custom_pkg = Package.objects.using(alias).select_related('program').filter(id=val['package_id'], organization=org).first()
+            ok, err, custom_ver, custom_ent = check_package_eligibility(
+                custom_pkg, organization=org, branch=branch, screening_outcome=gate_res.get('screening_outcome', 'CLEARED'), db_alias=alias
+            )
+            if not ok:
+                return Response({'error': err or 'Selected package is not eligible.'}, status=status.HTTP_400_BAD_REQUEST)
+            rec_pkg, rec_ver = custom_pkg, custom_ver
+            rec_reason = f"Selected by coach: {(custom_ent or {}).get('package_name') or custom_pkg.name}."
+            pkg_mode = 'MANUAL'
+            pkg_selected_by = request.user
+            pkg_selected_at = timezone.now()
 
         trainer = request.user if getattr(request.user, 'user_type', None) != 'MEMBER' else None
 
@@ -489,10 +518,14 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             resting_blood_pressure=val.get('resting_blood_pressure', ''), calculated_bmi=calc_bmi, bmr_rmr_kcal=rmr,
             tdee_kcal=tdee, daily_calorie_target=target_cal, nutrition_macros=macros, functional_tests_payload=func_tests,
             symptoms_and_safety_events=val.get('symptoms_and_safety_events') or {},
-            capability_matrix=AssessmentEngineService.calculate_capability_matrix(func_tests),
+            capability_matrix=cap_matrix,
             recommended_program=rec_pkg.program if rec_pkg else None, recommended_package=rec_pkg,
-            recommended_package_version=rec_ver, recommendation_reason=match_res.get('recommendation_reason'),
+            recommended_package_version=rec_ver, recommendation_reason=rec_reason,
             alternative_packages_payload=match_res.get('alternatives', []),
+            package_recommendation_mode=pkg_mode,
+            package_selected_by=pkg_selected_by,
+            package_selected_at=pkg_selected_at,
+            package_recommendation_snapshot=_snapshot_from_result(match_res),
             consent_body_measurements=val.get('consent_body_measurements', False),
             consent_movement_photos=val.get('consent_movement_photos', False),
             consent_ai_analysis=val.get('consent_ai_analysis', False),
@@ -663,21 +696,51 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             if instance.status == 'DRAFT':
                 instance.status = 'TESTING'
 
-        # Re-match recommended package if goal or timeline/frequency was updated
-        if any(k in request.data for k in ('target_goal', 'target_timeline_months', 'target_timeline_weeks', 'weekly_frequency_days')):
-            timeline_m = instance.target_timeline_months or 3
-            freq = instance.weekly_frequency_days or 3
-            match_res = AssessmentEngineService.match_system_packages(
-                organization=org, branch=instance.branch, goal=instance.target_goal,
-                timeline_months=timeline_m, weekly_frequency=freq, db_alias=alias,
+        # Package selection & recommendation updates (preserve MANUAL coach selection!)
+        from .services_assessment_recommendation import (
+            _snapshot_from_result,
+            recommend_packages_for_assessment,
+            select_assessment_package,
+        )
+
+        explicit_pkg_id = write_ser.validated_data.get('package_id') if 'package_id' in request.data else None
+        if 'package_id' in request.data and explicit_pkg_id:
+            instance.save(using=alias)
+            try:
+                instance = select_assessment_package(
+                    instance,
+                    actor_user=request.user,
+                    mode='MANUAL',
+                    package_id=str(explicit_pkg_id),
+                    db_alias=alias,
+                )
+            except ValueError as exc:
+                return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(MemberAssessmentDetailSerializer(instance, context={'request': request}).data)
+
+        if any(
+            k in request.data
+            for k in (
+                'target_goal',
+                'target_timeline_months',
+                'target_timeline_weeks',
+                'weekly_frequency_days',
+                'preferred_training_style',
+                'goal_discovery_answers',
+                'screening_outcome',
             )
-            rec_pkg = match_res.get('recommended_package')
-            if rec_pkg:
+        ):
+            match_res = recommend_packages_for_assessment(instance, db_alias=alias)
+            instance.package_recommendation_snapshot = _snapshot_from_result(match_res)
+            instance.alternative_packages_payload = match_res.get('alternatives', [])
+            if getattr(instance, 'package_recommendation_mode', 'AUTO') == 'AUTO':
+                rec_pkg = match_res.get('recommended_package')
                 instance.recommended_package = rec_pkg
                 instance.recommended_package_version = match_res.get('recommended_package_version')
                 instance.recommendation_reason = match_res.get('recommendation_reason')
-                instance.alternative_packages_payload = match_res.get('alternatives', [])
                 instance.recommended_program = rec_pkg.program if rec_pkg else None
+                if not rec_pkg:
+                    instance.package_recommendation_mode = 'NONE'
 
         instance.save(using=alias)
         return Response(MemberAssessmentDetailSerializer(instance, context={'request': request}).data)
@@ -1137,6 +1200,21 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             )
         alias, org = _resolve_db_and_org(request)
         assessment = self.get_object()
+        if assessment.recommended_package_id:
+            from .services_assessment_recommendation import check_package_eligibility
+            ok, err, _, _ = check_package_eligibility(
+                assessment.recommended_package,
+                organization=org,
+                branch=assessment.branch,
+                screening_outcome=getattr(assessment, 'par_q_outcome', '') or '',
+                ver=assessment.recommended_package_version,
+                db_alias=alias,
+            )
+            if not ok:
+                return Response(
+                    {'error': err or 'Selected package is no longer eligible for approval.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         app_ser = AssessmentApprovalSerializer(data=request.data)
         app_ser.is_valid(raise_exception=True)
         val = app_ser.validated_data
@@ -1291,6 +1369,60 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             db_alias=alias,
         )
         return Response(result, status=status.HTTP_200_OK)
+
+    def recommendations(self, request, pk=None):
+        """GET /api/v1/tenant/assessments/<id>/recommendations/ — live ranked recommendations & staleness."""
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        is_member = getattr(request.user, 'user_type', None) == 'MEMBER' and not getattr(request.user, 'is_staff', False)
+        from .services_assessment_recommendation import (
+            is_recommendation_stale,
+            recommend_packages_for_assessment,
+        )
+        res = recommend_packages_for_assessment(assessment, db_alias=alias)
+        recs = []
+        for card in res['recommendations']:
+            c = dict(card)
+            if is_member:
+                c.pop('staff_details', None)
+            recs.append(c)
+        return Response({
+            'schema_version': res['schema_version'],
+            'scoring_version': res['scoring_version'],
+            'generated_at': res['generated_at'],
+            'source_hash': res['source_hash'],
+            'status': res['status'],
+            'mode': getattr(assessment, 'package_recommendation_mode', 'AUTO'),
+            'is_stale': is_recommendation_stale(assessment, db_alias=alias),
+            'selected_package_id': str(assessment.recommended_package_id) if assessment.recommended_package_id else None,
+            'selected_package_version_id': str(assessment.recommended_package_version_id) if assessment.recommended_package_version_id else None,
+            'recommendation_reason': res['recommendation_reason'],
+            'recommendations': recs,
+        })
+
+    def select_package(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/select-package/ — AUTO, MANUAL, or NONE override."""
+        if getattr(request.user, 'user_type', None) == 'MEMBER' and not getattr(request.user, 'is_staff', False):
+            return Response({'error': 'Only staff may select assessment packages.'}, status=status.HTTP_403_FORBIDDEN)
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        from .serializers_assessment import AssessmentSelectPackageSerializer
+        from .services_assessment_recommendation import select_assessment_package
+        ser = AssessmentSelectPackageSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        val = ser.validated_data
+        try:
+            updated = select_assessment_package(
+                assessment,
+                actor_user=request.user,
+                mode=val['mode'],
+                package_id=str(val['package_id']) if val.get('package_id') else None,
+                selection_reason=val.get('selection_reason', ''),
+                db_alias=alias,
+            )
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(MemberAssessmentDetailSerializer(updated, context={'request': request}).data)
 
     def review_commitment(self, request, pk=None):
         """POST /api/v1/tenant/assessments/<id>/commitment/review/ — staff review & approval."""

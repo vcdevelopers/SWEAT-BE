@@ -144,6 +144,7 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
     sales_outcome_recorded_by_name = serializers.SerializerMethodField()
     commitment_status = serializers.SerializerMethodField()
     commitment_reviewed_by_name = serializers.SerializerMethodField()
+    package_selected_by_name = serializers.SerializerMethodField()
     medical_clearance_document_url = serializers.SerializerMethodField()
     medical_clearance_updated_by_name = serializers.SerializerMethodField()
     photos = serializers.SerializerMethodField()
@@ -197,6 +198,10 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
             # Catalog Recommendations
             'recommended_package',
             'alternatives',
+            'package_recommendation_mode',
+            'package_selected_by_name',
+            'package_selected_at',
+            'package_selection_reason',
             # Consents
             'consent_body_measurements',
             'consent_movement_photos',
@@ -364,6 +369,12 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
 
     def get_commitment_reviewed_by_name(self, obj) -> str:
         u = getattr(obj, 'commitment_reviewed_by', None)
+        if not u:
+            return ''
+        return f"{u.first_name} {u.last_name}".strip() or u.email
+
+    def get_package_selected_by_name(self, obj) -> str:
+        u = getattr(obj, 'package_selected_by', None)
         if not u:
             return ''
         return f"{u.first_name} {u.last_name}".strip() or u.email
@@ -799,3 +810,9 @@ class CommitmentPresentationEventSerializer(serializers.Serializer):
         ]
     )
     note = serializers.CharField(required=False, allow_blank=True, default='', max_length=500)
+
+
+class AssessmentSelectPackageSerializer(serializers.Serializer):
+    mode = serializers.ChoiceField(choices=['AUTO', 'MANUAL', 'NONE'])
+    package_id = serializers.UUIDField(required=False, allow_null=True)
+    selection_reason = serializers.CharField(required=False, allow_blank=True, default='', max_length=500)

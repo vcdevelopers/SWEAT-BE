@@ -445,6 +445,8 @@ urlpatterns = [
     path('assessments/<uuid:pk>/commitment/generate/', AssessmentSessionViewSet.as_view({'post': 'generate_commitment'}), name='assessment-commitment-generate'),
     path('assessments/<uuid:pk>/commitment/review/', AssessmentSessionViewSet.as_view({'post': 'review_commitment'}), name='assessment-commitment-review'),
     path('assessments/<uuid:pk>/commitment/event/', AssessmentSessionViewSet.as_view({'post': 'commitment_event'}), name='assessment-commitment-event'),
+    path('assessments/<uuid:pk>/recommendations/', AssessmentSessionViewSet.as_view({'get': 'recommendations'}), name='assessment-recommendations'),
+    path('assessments/<uuid:pk>/select-package/', AssessmentSessionViewSet.as_view({'post': 'select_package'}), name='assessment-select-package'),
     path('assessments/<uuid:pk>/approve-and-send/', AssessmentSessionViewSet.as_view({'post': 'approve_and_send'}), name='assessment-approve'),
     path('assessments/pair/', StudioScreenPairingView.as_view(), name='assessment-pair'),
 

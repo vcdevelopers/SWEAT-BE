@@ -154,75 +154,40 @@ class AssessmentEngineService:
         timeline_months: int = 6,
         weekly_frequency: int = 3,
         db_alias: Optional[str] = None,
+        preferred_training_style: str = 'PILATES',
+        screening_outcome: str = 'CLEARED',
+        training_experience: str = 'BEGINNER',
+        perceived_barrier: str = '',
+        member_confidence_score: Optional[int] = None,
+        readiness_stage: str = '',
+        capability_matrix: Optional[Dict[str, str]] = None,
+        goal_discovery_answers: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        from .services_assessment_recommendation import (
+            build_requirement_profile,
+            recommend_packages_for_inputs,
+        )
+
         alias = _get_alias(db_alias, organization)
-        now = timezone.now()
-        total_estimated_sessions = int(weekly_frequency * 4.33 * timeline_months)
-
-        packages_qs = (
-            Package.objects.using(alias)
-            .filter(organization=organization, status='ACTIVE')
-            .select_related('program')
-            .prefetch_related('versions__prices', 'versions__entitlement_definitions')
+        profile = build_requirement_profile(
+            target_goal=goal,
+            preferred_training_style=preferred_training_style,
+            weekly_frequency_days=weekly_frequency,
+            target_timeline_months=timeline_months,
+            training_experience=training_experience,
+            perceived_barrier=perceived_barrier,
+            member_confidence_score=member_confidence_score,
+            readiness_stage=readiness_stage,
+            screening_outcome=screening_outcome,
+            capability_matrix=capability_matrix,
+            goal_discovery_answers=goal_discovery_answers,
         )
-        if branch:
-            packages_qs = packages_qs.filter(
-                models.Q(branch_availabilities__branch=branch, branch_availabilities__status='ENABLED')
-                | models.Q(branch_availabilities__isnull=True)
-            ).distinct()
-
-        all_pkgs = list(packages_qs) or list(Package.objects.using(alias).filter(status='ACTIVE')[:5])
-        scored = []
-        for pkg in all_pkgs:
-            ver = pkg.get_active_version(as_of=now)
-            if not ver:
-                continue
-            ents = list(ver.entitlement_definitions.filter(status='ACTIVE'))
-            sessions = 0
-            for e in ents:
-                if e.entitlement_type in ['HOME_BRANCH_SESSION', 'CLASS_SESSION', 'PERSONAL_TRAINING_SESSION', 'OPEN_ACCESS']:
-                    sessions = 365 if e.is_unlimited else int(e.allocated_units or 0)
-            if sessions == 0:
-                import re
-                m = re.search(r'\b(\d{2,3})\b', pkg.name or '')
-                sessions = int(m.group(1)) if m else 0
-
-            p = ver.prices.filter(status='ACTIVE').first()
-            price = float(p.total_price) if p else 0.0
-            name_low = (pkg.name or '').lower()
-
-            score = 100
-            if goal in ['POSTURE_ALIGNMENT', 'MOBILITY_LONGEVITY'] and ('pilates' in name_low or '1:1' in name_low):
-                score += 50
-            elif goal in ['FAT_LOSS', 'ABDOMINAL_DEFINITION', 'BODY_RECOMPOSITION', 'STRENGTH_CONDITIONING', 'ENDURANCE'] and ('bootcamp' in name_low or 'hiit' in name_low or 'strength' in name_low):
-                score += 50
-            elif goal in ['WEIGHT_GAIN', 'MUSCLE_BUILDING', 'HYPERTROPHY_GLUTES'] and ('strength' in name_low or 'pt' in name_low or '1:1' in name_low):
-                score += 50
-            if sessions > 0:
-                score -= min(abs(sessions - total_estimated_sessions), 60)
-
-            scored.append({'package': pkg, 'ver': ver, 'sessions': sessions, 'price': price, 'score': score})
-
-        scored.sort(key=lambda x: x['score'], reverse=True)
-        if not scored:
-            return {'recommended_package': None, 'recommendation_reason': 'No matching package.', 'alternatives': []}
-
-        top = scored[0]
-        alts = scored[1:4]
-        goal_labels = dict(MemberAssessment.GOAL_CHOICES)
-        reason = (
-            f"Based on {weekly_frequency} days/week for {timeline_months} months for {goal_labels.get(goal, goal)}, "
-            f"we recommend {top['package'].name} ({top['sessions']} sessions)."
+        return recommend_packages_for_inputs(
+            organization=organization,
+            branch=branch,
+            profile=profile,
+            db_alias=alias,
         )
-        return {
-            'recommended_package': top['package'],
-            'recommended_package_version': top['ver'],
-            'recommended_program': top['package'].program,
-            'session_units': top['sessions'],
-            'price': top['price'],
-            'recommendation_reason': reason,
-            'alternatives': [{'id': str(a['package'].id), 'name': a['package'].name, 'sessions': a['sessions'], 'price': a['price']} for a in alts],
-        }
 
     @classmethod
     def calculate_metabolic_nutrition_plan(cls, **kwargs) -> Dict[str, Any]:
@@ -279,6 +244,21 @@ class AssessmentEngineService:
         assessment.coach_signed_off_by = reviewer_user
         assessment.reassessment_interval_weeks = reassessment_interval_weeks
         assessment.reassessment_due_date = now.date() + timedelta(weeks=reassessment_interval_weeks)
+
+        if assessment.commitment_summary and assessment.commitment_status in ('DRAFT', 'APPROVED'):
+            from .services_assessment_commitment import (
+                compute_commitment_source_hash,
+                resolve_package_entitlements,
+            )
+
+            entitlements = resolve_package_entitlements(assessment, db_alias=alias)
+            summary = dict(assessment.commitment_summary)
+            milestones = dict(summary.get('progress_milestones') or {})
+            milestones['reassessment_due_date'] = assessment.reassessment_due_date.isoformat()
+            milestones['reassessment_interval_weeks'] = reassessment_interval_weeks
+            summary['progress_milestones'] = milestones
+            summary['source_hash'] = compute_commitment_source_hash(assessment, entitlements, db_alias=alias)
+            assessment.commitment_summary = summary
 
         if coach_notes:
             assessment.coach_notes = coach_notes.strip()

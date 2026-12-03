@@ -743,6 +743,9 @@ class LeadViewSet(viewsets.ModelViewSet):
             assignment_mode = None
 
         assigned_sales_user = serializer.validated_data.get('assigned_sales_user')
+        if assigned_sales_user:
+            # A manual staff selection always wins over auto / round-robin assignment.
+            assignment_mode = 'MANUAL'
         if assigned_sales_user and assignment_mode != 'AUTO':
             from .services_lead_assignment import LeadAssignmentEligibilityService
             is_valid, validation_err = LeadAssignmentEligibilityService.validate_assignee_eligibility(
@@ -1337,9 +1340,9 @@ class LeadViewSet(viewsets.ModelViewSet):
         if not branch_id:
             return Response({'error': 'branch_id is required'}, status=status.HTTP_400_BAD_REQUEST)
 
-        permitted_branches = get_user_effective_branch_ids(request.user, alias)
-        if permitted_branches is not None and str(branch_id) not in permitted_branches:
-            return Response({'error': 'You do not have permission to book trials at this branch.'}, status=status.HTTP_403_FORBIDDEN)
+        # Policy 2026-12-03: trial booking allowed for any permitted staff at ANY branch
+        # (branch scoping no longer blocks booking a trial for a lead).
+        get_user_effective_branch_ids(request.user, alias)
 
         try:
             branch = Branch.objects.using(alias).get(id=branch_id)
@@ -2959,9 +2962,8 @@ class TrialBookingViewSet(viewsets.ModelViewSet):
             occ = get_object_or_404(ClassOccurrence.objects.using(alias), id=class_occurrence_id)
             branch_id = occ.branch_id
 
-        permitted_branches = get_user_effective_branch_ids(request.user, alias)
-        if permitted_branches is not None and str(branch_id) not in permitted_branches:
-            raise PermissionDenied("You do not have permission to book trials at this branch.")
+        # Policy 2026-12-03: trial booking allowed for any permitted staff at ANY branch.
+        get_user_effective_branch_ids(request.user, alias)
 
         org = _get_org(request)
         lead_qs = Lead.objects.using(alias)

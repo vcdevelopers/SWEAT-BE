@@ -3430,7 +3430,11 @@ class MobileQRPassView(APIView):
 
         now = timezone.now()
 
-        # 1. Resolve target booking (either explicitly by ID or nearest upcoming confirmed booking)
+        # 1. Resolve target booking. The booking_id is used only as a HINT: if it is valid AND belongs
+        #    to this member, use it; otherwise fall back to the member's nearest upcoming/active confirmed
+        #    booking below. This keeps the turnstile QR working when the app sends a stale / wrong /
+        #    duplicate-account booking id (previously returned 404 "not found" or 403 "access denied").
+        booking = None
         if booking_id:
             try:
                 booking = (
@@ -3439,11 +3443,11 @@ class MobileQRPassView(APIView):
                     .get(id=booking_id)
                 )
             except Booking.DoesNotExist:
-                return Response({'detail': 'Booking not found.'}, status=status.HTTP_404_NOT_FOUND)
+                booking = None
+            if booking is not None and booking.user_profile_id != profile.id:
+                booking = None
 
-            if booking.user_profile_id != profile.id:
-                return Response({'detail': 'Access denied.'}, status=status.HTTP_403_FORBIDDEN)
-        else:
+        if booking is None:
             # Query candidate bookings that are upcoming or currently in session (no restrictive today_end cutoff)
             candidate_bookings = (
                 Booking.objects.using(alias)

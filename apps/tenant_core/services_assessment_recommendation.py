@@ -793,7 +793,7 @@ def select_assessment_package(
         if (
             assessment.recommended_package_id != prev_pkg_id
             or assessment.recommended_package_version_id != prev_ver_id
-        ) and getattr(assessment, 'commitment_status', 'NOT_GENERATED') in ('DRAFT', 'APPROVED'):
+        ) and getattr(assessment, 'commitment_status', 'NOT_GENERATED') in ('GENERATED', 'DRAFT', 'APPROVED'):
             assessment.commitment_status = 'STALE'
             update_fields.append('commitment_status')
 

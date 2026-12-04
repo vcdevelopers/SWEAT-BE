@@ -14,6 +14,7 @@ Endpoints:
 """
 
 import logging
+import uuid
 from datetime import date
 from decimal import Decimal
 from typing import Optional
@@ -145,6 +146,7 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         'recommendations': 'performance.assessments.view',
         'transformation_status_view': 'performance.assessments.view',
         'transformation': 'performance.assessments.edit',
+        'transformation_review': 'performance.assessments.edit',
         'create': 'performance.assessments.create',
         'register_lead': 'performance.assessments.create',
         'update': 'performance.assessments.edit',
@@ -928,7 +930,11 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         assessment = self.get_object()
 
         from .services_transformation import (
-            TransformationError, TransformationNotPermitted, TransformationPipeline, get_renderer,
+            TransformationError,
+            TransformationNotPermitted,
+            TransformationPipeline,
+            get_renderer,
+            is_transformation_stale,
         )
 
         # Consent is a hard gate, checked up front so the member never waits on a queue for an
@@ -942,10 +948,32 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             return Response({'error': msg}, status=status.HTTP_403_FORBIDDEN)
 
         # Idempotency guard: if a build is already queued or running, return 202 without duplicating it.
-        if assessment.transformation_status in ('QUEUED', 'PROCESSING'):
+        if assessment.transformation_status in ('QUEUED', 'GENERATING', 'PROCESSING'):
             return Response({'status': assessment.transformation_status}, status=status.HTTP_202_ACCEPTED)
 
         renderer_name = request.data.get('renderer')
+        milestone_id = request.data.get('milestone_id')
+        milestone_ids = request.data.get('milestone_ids')
+        force_rebuild = bool(request.data.get('force', False))
+        selected_renderer = get_renderer(renderer_name)
+
+        # Reuse cached approved/reviewed preview when context hash & renderer are unchanged
+        existing_payload = dict(assessment.transformation_payload or {})
+        if (
+            not milestone_id
+            and not milestone_ids
+            and not force_rebuild
+            and assessment.transformation_status in ('APPROVED', 'COMPLETED', 'REVIEW_REQUIRED')
+            and existing_payload.get('renderer') == selected_renderer.name
+            and not is_transformation_stale(assessment)
+        ):
+            return Response({
+                'status': assessment.transformation_status,
+                'cached': True,
+                **existing_payload,
+            }, status=status.HTTP_200_OK)
+
+        gen_req_id = str(uuid.uuid4())
 
         # A three-milestone build is ~90s of hosted round-trips; holding the request open that
         # long times the browser out ("preview could not be produced") even though the server
@@ -960,20 +988,25 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
                 from django.db import transaction
                 from .tasks_transformation import run_assessment_transformation
                 with transaction.atomic(using=alias):
+                    next_payload = dict(existing_payload) if (milestone_id or milestone_ids) else {}
+                    next_payload['generation_request_id'] = gen_req_id
                     claimed = (
                         MemberAssessment.objects.using(alias)
                         .filter(pk=assessment.pk)
-                        .exclude(transformation_status__in=['QUEUED', 'PROCESSING'])
-                        .update(transformation_status='PROCESSING', transformation_payload={})
+                        .exclude(transformation_status__in=['QUEUED', 'GENERATING', 'PROCESSING'])
+                        .update(transformation_status='QUEUED', transformation_payload=next_payload)
                     )
                 if not claimed:
-                    return Response({'status': 'PROCESSING'}, status=status.HTTP_202_ACCEPTED)
+                    return Response({'status': 'QUEUED'}, status=status.HTTP_202_ACCEPTED)
                 run_assessment_transformation.delay(
                     tenant_id=str(tenant_id),
                     assessment_id=str(assessment.id),
                     renderer_name=renderer_name,
+                    milestone_id=milestone_id,
+                    milestone_ids=milestone_ids,
+                    generation_request_id=gen_req_id,
                 )
-                return Response({'status': 'PROCESSING'}, status=status.HTTP_202_ACCEPTED)
+                return Response({'status': 'QUEUED', 'generation_request_id': gen_req_id}, status=status.HTTP_202_ACCEPTED)
             except Exception:
                 logger.warning(
                     "Could not queue the transformation for assessment %s; building it inline.",
@@ -981,9 +1014,16 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
                 )
 
         # Fallback: no tenant on the request, or no broker reachable — build inline.
-        renderer = get_renderer(renderer_name)
+        renderer = selected_renderer
         try:
-            result = TransformationPipeline.build(assessment, renderer=renderer, db_alias=alias)
+            result = TransformationPipeline.build(
+                assessment,
+                renderer=renderer,
+                db_alias=alias,
+                milestone_id=milestone_id,
+                milestone_ids=milestone_ids,
+                generation_request_id=gen_req_id,
+            )
         except TransformationNotPermitted as exc:
             assessment.transformation_status = 'REFUSED_NO_CONSENT'
             assessment.transformation_payload = {'error': str(exc)}
@@ -997,16 +1037,14 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
                 'transformation_status', 'transformation_payload', 'updated_at'])
             return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-        accepted = result.get('accepted_count', 0)
-        if accepted == 0:
-            assessment.transformation_status = 'FAILED'
-        elif result.get('rejected'):
-            assessment.transformation_status = 'PARTIAL'
-        else:
-            assessment.transformation_status = 'COMPLETED'
+        from .tasks_transformation import resolve_aggregate_transformation_status
+
+        assessment.transformation_status = resolve_aggregate_transformation_status(result, renderer.is_generative)
 
         assessment.transformation_payload = result
         assessment.transformation_generated_at = timezone.now()
+        assessment.transformation_reviewed_by = None
+        assessment.transformation_reviewed_at = None
         assessment.save(using=alias)
 
         return Response({
@@ -1014,13 +1052,112 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             **result,
         }, status=status.HTTP_200_OK)
 
+    def transformation_review(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/transformation/review/ — staff approval/removal gate."""
+        user_type = getattr(request.user, 'user_type', None)
+        is_staff = getattr(request.user, 'is_staff', False)
+        if user_type == 'MEMBER' and not is_staff:
+            return Response({'error': 'Permission denied. Staff review required.'}, status=status.HTTP_403_FORBIDDEN)
+
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        decision = (request.data.get('decision') or '').strip().upper()
+        review_notes = (request.data.get('review_notes') or '').strip()
+
+        if decision not in ('APPROVED', 'REJECTED', 'REMOVE'):
+            return Response(
+                {'error': 'decision must be APPROVED, REJECTED, or REMOVE.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if decision in ('REJECTED', 'REMOVE'):
+            assessment.transformation_status = 'NOT_GENERATED'
+            assessment.transformation_payload = {}
+            assessment.transformation_reviewed_by = request.user
+            assessment.transformation_reviewed_at = timezone.now()
+            assessment.transformation_review_notes = review_notes
+            assessment.month_1_image_url = None
+            assessment.month_2_image_url = None
+            assessment.month_3_image_url = None
+            assessment.save(using=alias)
+            return Response({'status': assessment.transformation_status}, status=status.HTTP_200_OK)
+
+        if not getattr(assessment, 'consent_image_generation', False):
+            return Response(
+                {'error': 'Cannot approve transformation preview without member consent.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        from .services_transformation import is_transformation_stale
+
+        if is_transformation_stale(assessment):
+            assessment.transformation_status = 'STALE'
+            assessment.save(using=alias, update_fields=['transformation_status', 'updated_at'])
+            return Response(
+                {'error': 'Transformation preview is stale due to updated assessment facts. Regenerate before approving.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payload = dict(assessment.transformation_payload or {})
+        milestones = dict(payload.get('milestones') or {})
+        expected_count = int(payload.get('expected_milestones') or 3)
+        if not milestones:
+            return Response({'error': 'No generated milestones available to approve.'}, status=status.HTTP_400_BAD_REQUEST)
+        if assessment.transformation_status == 'PARTIAL' or len(milestones) < expected_count or payload.get('rejected'):
+            return Response(
+                {'error': 'Cannot approve an incomplete transformation preview. Retry failed stages first.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        for ms in milestones.values():
+            if isinstance(ms, dict):
+                ms['review_status'] = 'APPROVED'
+                ms['badge_label'] = 'AI-generated illustration · Reviewed' if payload.get('is_generative') else 'Silhouette Morph · Reviewed'
+        payload['milestones'] = milestones
+        payload['review_status'] = 'APPROVED'
+
+        assessment.transformation_payload = payload
+        assessment.transformation_status = 'APPROVED'
+        assessment.transformation_reviewed_by = request.user
+        assessment.transformation_reviewed_at = timezone.now()
+        assessment.transformation_review_notes = review_notes
+        assessment.save(using=alias)
+
+        return Response({
+            'status': assessment.transformation_status,
+            'reviewed_at': assessment.transformation_reviewed_at.isoformat(),
+            **payload,
+        }, status=status.HTTP_200_OK)
+
     def transformation_status_view(self, request, pk=None):
         """GET /api/v1/tenant/assessments/<id>/transformation/ — what was produced, and how."""
         assessment = self.get_object()
+        user_type = getattr(request.user, 'user_type', None)
+        is_staff = getattr(request.user, 'is_staff', False)
+
+        from .services_media import build_signed_media_url
+        from .services_transformation import is_transformation_stale
+
+        effective_status = assessment.transformation_status
+        if effective_status in ('APPROVED', 'COMPLETED', 'REVIEW_REQUIRED') and is_transformation_stale(assessment):
+            effective_status = 'STALE'
+
+        baseline_url = None
+        if getattr(assessment, 'photo_front', None) and getattr(assessment.photo_front, 'name', None):
+            baseline_url = build_signed_media_url(assessment.photo_front.name)
+        elif getattr(assessment, 'photo_front_url', None):
+            baseline_url = assessment.photo_front_url
+
         payload = dict(assessment.transformation_payload or {})
+        is_gen = bool(payload.get('is_generative', False))
+        if user_type == 'MEMBER' and not is_staff:
+            allowed_statuses = ('APPROVED',) if is_gen else ('APPROVED', 'COMPLETED')
+            if not assessment.consent_image_generation or effective_status not in allowed_statuses:
+                return Response({'status': effective_status, 'milestones': {}}, status=status.HTTP_200_OK)
+            for secret_key in ('cost_per_image_usd', 'error', 'rejected', 'rejected_diagnostics', 'generation_request_id'):
+                payload.pop(secret_key, None)
         milestones = payload.get('milestones')
         if isinstance(milestones, dict):
-            from .services_media import build_signed_media_url
             signed_milestones = {}
             for key, val in milestones.items():
                 if isinstance(val, dict) and val.get('url'):
@@ -1040,7 +1177,8 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             payload['milestones'] = signed_milestones
 
         return Response({
-            'status': assessment.transformation_status,
+            'status': effective_status,
+            'baseline_url': baseline_url,
             'generated_at': assessment.transformation_generated_at.isoformat()
                             if assessment.transformation_generated_at else None,
             **payload,

@@ -340,14 +340,27 @@ class MemberAssessment(models.Model):
     # be shown - so a coach can always answer "where did this picture come from".
     TRANSFORMATION_STATUS_CHOICES = [
         ('NOT_REQUESTED', 'Not requested'),
+        ('NOT_GENERATED', 'Not generated'),
+        ('QUEUED', 'Queued for generation'),
+        ('GENERATING', 'Generating preview'),
+        ('PROCESSING', 'Processing preview'),
+        ('REVIEW_REQUIRED', 'Generated — awaiting staff review'),
+        ('APPROVED', 'Reviewed and approved'),
         ('COMPLETED', 'Preview generated'),
         ('PARTIAL', 'Some milestones rejected by verification'),
         ('FAILED', 'Preview could not be produced'),
+        ('STALE', 'Outdated — assessment facts changed'),
         ('REFUSED_NO_CONSENT', 'Member did not consent to a generated preview'),
     ]
     transformation_status = models.CharField(max_length=30, choices=TRANSFORMATION_STATUS_CHOICES, default='NOT_REQUESTED')
     transformation_payload = models.JSONField(default=dict, blank=True)
     transformation_generated_at = models.DateTimeField(null=True, blank=True)
+    transformation_reviewed_by = models.ForeignKey(
+        'TenantUser', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='reviewed_transformation_assessments',
+    )
+    transformation_reviewed_at = models.DateTimeField(null=True, blank=True)
+    transformation_review_notes = models.TextField(blank=True, default='')
 
     # =========================================================================
     # COACH REVIEW & UNLOCK GATE

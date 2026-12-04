@@ -715,11 +715,18 @@ class MemberAssessmentPortalReportSerializer(serializers.ModelSerializer):
         return f"{u.first_name or ''} {u.last_name or ''}".strip() or u.email
 
     def get_vitals(self, obj) -> dict:
+        bmi_val = None
+        if getattr(obj, 'calculated_bmi', None) is not None:
+            bmi_val = float(obj.calculated_bmi)
+        elif getattr(obj, 'measured_height_cm', None) and getattr(obj, 'measured_weight_kg', None):
+            h_m = float(obj.measured_height_cm) / 100.0
+            if h_m > 0:
+                bmi_val = round(float(obj.measured_weight_kg) / (h_m ** 2), 1)
         return {
             'height_cm': float(obj.measured_height_cm) if obj.measured_height_cm is not None else None,
             'weight_kg': float(obj.measured_weight_kg) if obj.measured_weight_kg is not None else None,
             'waist_cm': float(obj.waist_circumference_cm) if obj.waist_circumference_cm is not None else None,
-            'bmi': float(obj.bmi) if obj.bmi is not None else None,
+            'bmi': bmi_val,
             'resting_hr_bpm': obj.resting_heart_rate_bpm,
             'resting_bp': obj.resting_blood_pressure or '',
         }
@@ -739,27 +746,44 @@ class MemberAssessmentPortalReportSerializer(serializers.ModelSerializer):
     def get_transformation(self, obj):
         if not obj.consent_image_generation:
             return None
+        from .services_transformation import is_transformation_stale
+
         payload = dict(obj.transformation_payload or {})
+        is_gen = bool(payload.get('is_generative', False))
+        allowed_statuses = ('APPROVED',) if is_gen else ('APPROVED', 'COMPLETED')
+        if obj.transformation_status not in allowed_statuses or is_transformation_stale(obj):
+            return None
+
         milestones = payload.get('milestones')
+        sanitized_milestones = {}
         if isinstance(milestones, dict):
-            signed = {}
             for key, val in milestones.items():
-                if isinstance(val, dict) and val.get('url'):
-                    rel = str(val['url'])
-                    if rel.startswith('/media/'):
-                        rel = rel[len('/media/'):]
-                    elif rel.startswith('media/'):
-                        rel = rel[len('media/'):]
-                    rel = rel.split('?')[0]
-                    signed[key] = {**val, 'url': build_signed_media_url(rel)}
-                else:
-                    signed[key] = val
-            payload['milestones'] = signed
+                if not isinstance(val, dict) or not val.get('url'):
+                    continue
+                raw = str(val['url'])
+                rel = raw[len('/media/'):] if raw.startswith('/media/') else (raw[len('media/'):] if raw.startswith('media/') else raw)
+                rel = rel.split('?')[0]
+                sanitized_milestones[key] = {
+                    'id': val.get('id'),
+                    'order': val.get('order'),
+                    'offset_days': val.get('offset_days'),
+                    'label': val.get('label'),
+                    'title': val.get('title'),
+                    'visual_stage': val.get('visual_stage'),
+                    'badge_label': val.get('badge_label') or (
+                        'AI-generated illustration · Reviewed' if is_gen else 'Quick Preview · Silhouette Morph'
+                    ),
+                    'is_prediction': False,
+                    'url': build_signed_media_url(rel),
+                }
         return {
             'status': obj.transformation_status,
+            'is_generative': is_gen,
             'generated_at': obj.transformation_generated_at.isoformat() if obj.transformation_generated_at else None,
-            'disclaimer': payload.get('disclaimer') or '',
-            'milestones': payload.get('milestones') or {},
+            'disclaimer': payload.get('disclosure') or payload.get('disclaimer') or (
+                'AI-generated visualization for illustrative purposes only. Actual fitness results and appearance may vary.'
+            ),
+            'milestones': sanitized_milestones,
         }
 
     def get_fifteen_day_nutrition_plan(self, obj):

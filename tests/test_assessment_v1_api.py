@@ -34,12 +34,31 @@ class AssessmentApiTestCase(TestCase):
     databases = {'default', 'tenant_test'}
 
     def setUp(self):
+        from apps.master.models_infra import TenantDataSource
+        from apps.master.models_tenant import Tenant
+
         set_tenant_db_alias(DB)
         self.factory = APIRequestFactory()
         self.org = Organization.objects.using(DB).create(
             name='Assessment API Test Org',
             code=f'API-{uuid.uuid4().hex[:4].upper()}',
             status='ACTIVE',
+        )
+        tenant, _ = Tenant.objects.using('default').get_or_create(
+            slug='assessment-api-test',
+            defaults={
+                'code': 'ASSESSMENT-API-TEST',
+                'name': 'Assessment API Test Tenant',
+                'status': 'ACTIVE',
+            },
+        )
+        TenantDataSource.objects.using('default').get_or_create(
+            db_name=DB,
+            defaults={
+                'tenant': tenant,
+                'database_name': DB,
+                'status': 'ACTIVE',
+            },
         )
         self.location = Location.objects.using(DB).create(
             organization=self.org,
@@ -66,6 +85,17 @@ class AssessmentApiTestCase(TestCase):
             last_name_snapshot='Tester',
             date_of_birth=date(1996, 4, 10),
             gender='FEMALE',
+        )
+        self.other_user = self._make_user('other_member', 'MEMBER')
+        self.other_profile = UserProfile.objects.using(DB).create(
+            user=self.other_user,
+            preferred_branch=self.branch,
+            member_status='ACTIVE',
+            member_type='MEMBER',
+            first_name_snapshot='Other',
+            last_name_snapshot='Member',
+            date_of_birth=date(1994, 8, 20),
+            gender='MALE',
         )
 
     def tearDown(self):
@@ -500,14 +530,24 @@ class AssessmentApiTestCase(TestCase):
 
     def test_nutrition_generate_review_lifecycle_and_tv_privacy(self):
         """Phase 2 end-to-end: generate -> member 403 on review -> staff approve -> active Day-15 task -> TV privacy."""
-        from apps.tenant_core.models_crm import SalesFollowupTask
+        from apps.tenant_core.models_crm import Lead, SalesFollowupTask
         from apps.tenant_core.models_wellness import NutritionTarget
         from apps.tenant_core.views_assessment import StudioScreenPairingView
 
+        lead = Lead.objects.using(DB).create(
+            organization=self.org,
+            branch=self.branch,
+            first_name='Member',
+            last_name='One',
+            phone_normalized='+919876543299',
+            current_status='NEW',
+            assigned_sales_user=self.coach,
+        )
         assessment = MemberAssessment.objects.using(DB).create(
             organization=self.org,
             branch=self.branch,
             user_profile=self.member_profile,
+            lead=lead,
             member_name='Member One',
             measured_height_cm=175,
             measured_weight_kg=80,
@@ -555,6 +595,7 @@ class AssessmentApiTestCase(TestCase):
         for payload in (
             {'target_status': 'OFFERED'},
             {'target_status': 'ACTIVE', 'followup_opt_in': True},
+            {'target_status': 'ACTIVE', 'followup_opt_in': True},
             {'checkin_day': 3, 'checkin_note': 'Feeling energized'},
         ):
             req_l = self.factory.post(
@@ -571,7 +612,7 @@ class AssessmentApiTestCase(TestCase):
 
         # 5. Studio TV summary includes nutrition_summary but excludes private allergies/avoid/review notes
         assessment.refresh_from_db(using=DB)
-        tv_payload = StudioScreenPairingView()._approved_summary(assessment, DB)
+        tv_payload = StudioScreenPairingView._approved_summary(assessment)
         self.assertIsNotNone(tv_payload.get('nutrition_summary'))
         tv_text = str(tv_payload)
         self.assertNotIn('peanuts', tv_text)
@@ -675,7 +716,7 @@ class AssessmentApiTestCase(TestCase):
 
         # 3. Studio TV summary never leaks discovery/objection/sales notes
         assessment.refresh_from_db(using=DB)
-        tv_text = str(StudioScreenPairingView()._approved_summary(assessment, DB))
+        tv_text = str(StudioScreenPairingView._approved_summary(assessment))
         self.assertNotIn('Wedding in 3 months', tv_text)
         self.assertNotIn('Private price objection', tv_text)
         self.assertNotIn('Private follow-up call Friday', tv_text)
@@ -979,13 +1020,13 @@ class AssessmentApiTestCase(TestCase):
         assessment = MemberAssessment.objects.using(DB).create(
             organization=self.org,
             branch=self.branch,
-            member_profile=self.member_profile,
+            user_profile=self.member_profile,
             member_name='Test Member',
             target_goal='POSTURE_ALIGNMENT',
             preferred_training_style='PILATES',
             weekly_frequency_days=3,
             target_timeline_months=3,
-            status='DRAFT',
+            status='APPROVED',
         )
         view = AssessmentSessionViewSet.as_view({'get': 'recommendations'})
 
@@ -1007,7 +1048,7 @@ class AssessmentApiTestCase(TestCase):
         assessment = MemberAssessment.objects.using(DB).create(
             organization=self.org,
             branch=self.branch,
-            member_profile=self.member_profile,
+            user_profile=self.member_profile,
             member_name='Coach Select Member',
             target_goal='POSTURE_ALIGNMENT',
             preferred_training_style='PILATES',

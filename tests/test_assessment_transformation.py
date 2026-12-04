@@ -172,7 +172,9 @@ class MilestoneScalingTests(unittest.TestCase):
 class RendererSelectionTests(unittest.TestCase):
 
     def test_morph_is_the_default(self):
-        self.assertIsInstance(get_renderer(), SilhouetteMorphRenderer)
+        from django.test import override_settings
+        with override_settings(TRANSFORMATION_RENDERER=''):
+            self.assertIsInstance(get_renderer(), SilhouetteMorphRenderer)
 
     def test_fal_is_opt_in_by_name(self):
         self.assertIsInstance(get_renderer('fal'), FalEditRenderer)
@@ -218,4 +220,6 @@ class ReplicateRendererTests(unittest.TestCase):
             self.assertIn(forbidden.lower(), prompt.lower())
 
     def test_morph_remains_the_default(self):
-        self.assertIsInstance(get_renderer(None), SilhouetteMorphRenderer)
+        from django.test import override_settings
+        with override_settings(TRANSFORMATION_RENDERER=''):
+            self.assertIsInstance(get_renderer(None), SilhouetteMorphRenderer)

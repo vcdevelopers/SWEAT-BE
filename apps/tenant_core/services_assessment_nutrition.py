@@ -25,7 +25,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from .models_assessment import MemberAssessment
-from .models_crm import SalesFollowupTask
+from .models_crm import Lead, SalesFollowupTask
 from .models_memberships import Membership
 from .models_wellness import FoodCategory, FoodItem, FoodProvenance, NutritionTarget
 from .services_assessment_metrics import calculate_metabolic_nutrition_plan
@@ -644,7 +644,14 @@ def review_nutrition_plan(
 
 def _ensure_day15_followup_task(assessment: MemberAssessment, *, actor_user, db_alias: str) -> Optional[SalesFollowupTask]:
     """Idempotently creates/reuses one Day-15 CRM SalesFollowupTask when opted in and linked to a Lead."""
-    if not assessment.nutrition_followup_opt_in or not assessment.lead_id:
+    if not assessment.nutrition_followup_opt_in:
+        return None
+    if not assessment.lead_id and assessment.user_profile_id:
+        converted_lead = Lead.objects.using(db_alias).filter(converted_user_profile_id=assessment.user_profile_id).first()
+        if converted_lead:
+            assessment.lead = converted_lead
+            assessment.save(using=db_alias, update_fields=['lead', 'updated_at'])
+    if not assessment.lead_id:
         return None
 
     ext_ref = f'assessment_nutrition_day15:{assessment.id}'

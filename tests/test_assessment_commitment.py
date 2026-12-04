@@ -278,6 +278,43 @@ class CommitmentEngineTests(unittest.TestCase):
         self.assertEqual(summary['generation_source'], 'DETERMINISTIC')
         self.assertNotIn('FAT_LOSS', str(summary))
 
+    def test_portal_report_serializer_vitals_bmi_valid_and_missing(self):
+        from apps.tenant_core.serializers_assessment import MemberAssessmentPortalReportSerializer
+
+        ser = MemberAssessmentPortalReportSerializer()
+        with_calc = SimpleNamespace(
+            measured_height_cm=175,
+            measured_weight_kg=80,
+            waist_circumference_cm=90,
+            calculated_bmi=26.1,
+            resting_heart_rate_bpm=68,
+            resting_blood_pressure='120/80',
+        )
+        self.assertEqual(ser.get_vitals(with_calc)['bmi'], 26.1)
+
+        with_derived = SimpleNamespace(
+            measured_height_cm=165,
+            measured_weight_kg=60,
+            waist_circumference_cm=None,
+            calculated_bmi=None,
+            resting_heart_rate_bpm=None,
+            resting_blood_pressure='',
+        )
+        self.assertEqual(ser.get_vitals(with_derived)['bmi'], 22.0)
+
+        with_missing = SimpleNamespace(
+            measured_height_cm=None,
+            measured_weight_kg=None,
+            waist_circumference_cm=None,
+            calculated_bmi=None,
+            resting_heart_rate_bpm=None,
+            resting_blood_pressure='',
+        )
+        vitals_missing = ser.get_vitals(with_missing)
+        self.assertIsNone(vitals_missing['bmi'])
+        self.assertIsNone(vitals_missing['height_cm'])
+        self.assertIsNone(vitals_missing['weight_kg'])
+
 
 if __name__ == '__main__':
     unittest.main()

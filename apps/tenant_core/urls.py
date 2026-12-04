@@ -436,6 +436,7 @@ urlpatterns = [
     path('assessments/register-lead/', AssessmentSessionViewSet.as_view({'post': 'register_lead'}), name='assessment-register-lead'),
     path('assessments/<uuid:pk>/capture/', AssessmentSessionViewSet.as_view({'post': 'capture_photos'}), name='assessment-capture'),
     path('assessments/<uuid:pk>/transformation/', AssessmentSessionViewSet.as_view({'post': 'transformation', 'get': 'transformation_status_view'}), name='assessment-transformation'),
+    path('assessments/<uuid:pk>/transformation/review/', AssessmentSessionViewSet.as_view({'post': 'transformation_review'}), name='assessment-transformation-review'),
     path('assessments/<uuid:pk>/scan/', AssessmentSessionViewSet.as_view({'get': 'scan_status_view'}), name='assessment-scan-status'),
     path('assessments/<uuid:pk>/rescan/', AssessmentSessionViewSet.as_view({'post': 'rescan'}), name='assessment-rescan'),
     path('assessments/<uuid:pk>/nutrition/generate/', AssessmentSessionViewSet.as_view({'post': 'generate_nutrition'}), name='assessment-nutrition-generate'),

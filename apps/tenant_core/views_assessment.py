@@ -14,6 +14,7 @@ Endpoints:
 """
 
 import logging
+import uuid
 from datetime import date
 from decimal import Decimal
 from typing import Optional
@@ -33,15 +34,18 @@ from django.utils import timezone
 from config.routers import get_tenant_db_alias
 from .models_assessment import MemberAssessment, AssessmentTestProgression
 from .models_org import Organization, Branch
-from .models_crm import UserProfile
+from .models_crm import UserProfile, Lead, LeadSource
 from .models_catalog import Package
 from .serializers_assessment import (
     MemberAssessmentDetailSerializer, MemberAssessmentWriteSerializer,
     AssessmentApprovalSerializer, AssessmentTestProgressionSerializer,
-    ProgressionApprovalSerializer,
+    ProgressionApprovalSerializer, AssessmentLeadIntakeSerializer,
+    TimelineEstimatePreviewSerializer,
+    NutritionPlanReviewSerializer, NutritionOnboardingLifecycleSerializer,
 )
 from .permissions import RequireActiveTenantAndOrg, TenantRBACPermission
 from .services_assessment import AssessmentEngineService
+from .services_crm import CRMLeadService
 from .services_assessment_screening import evaluate_safety_readiness
 from .services_assessment_metrics import calculate_metabolic_nutrition_plan
 from .services_assessment_progress import compare_assessments, approve_progression
@@ -124,6 +128,8 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_permissions(self):
+        if getattr(self, 'action', None) == 'my_report':
+            return [IsAuthenticated()]
         if getattr(djsettings, 'ASSESSMENT_RBAC_ENFORCED', False):
             return [IsAuthenticated(), TenantRBACPermission()]
         return [IsAuthenticated()]
@@ -135,13 +141,26 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         'scan_status_view': 'performance.assessments.view',
         'comparison': 'performance.assessments.view',
         'test_library': 'performance.assessments.view',
+        'estimate_timeline': 'performance.assessments.view',
+        'food_search': 'performance.assessments.view',
+        'recommendations': 'performance.assessments.view',
         'transformation_status_view': 'performance.assessments.view',
         'transformation': 'performance.assessments.edit',
+        'transformation_review': 'performance.assessments.edit',
         'create': 'performance.assessments.create',
+        'register_lead': 'performance.assessments.create',
         'update': 'performance.assessments.edit',
         'partial_update': 'performance.assessments.edit',
         'capture_photos': 'performance.assessments.edit',
         'rescan': 'performance.assessments.edit',
+        'generate_nutrition': 'performance.assessments.edit',
+        'nutrition_lifecycle': 'performance.assessments.edit',
+        'sales_outcome': 'performance.assessments.edit',
+        'select_package': 'performance.assessments.edit',
+        'generate_commitment': 'performance.assessments.edit',
+        'commitment_event': 'performance.assessments.edit',
+        'review_nutrition': 'performance.assessments.approve',
+        'review_commitment': 'performance.assessments.approve',
         'approve_and_send': 'performance.assessments.approve',
     }
     parser_classes = [MultiPartParser, FormParser, JSONParser]
@@ -210,6 +229,10 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         trainer_id = (params.get('conducted_by') or params.get('trainer_id') or '').strip()
         if trainer_id:
             qs = qs.filter(conducted_by_trainer_id=trainer_id)
+
+        user_profile_id = (params.get('user_profile_id') or '').strip()
+        if user_profile_id:
+            qs = qs.filter(user_profile_id=user_profile_id)
 
         date_from = (params.get('date_from') or params.get('start_date') or '').strip()
         date_to = (params.get('date_to') or params.get('end_date') or '').strip()
@@ -320,6 +343,21 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             'updated_at': instance.updated_at.isoformat() if instance.updated_at else None,
         }
 
+    @staticmethod
+    def _member_has_completed_initial(alias: str, org, user_profile, exclude_id=None) -> bool:
+        """Return True if the member already has an APPROVED first baseline (INITIAL) assessment."""
+        if not user_profile:
+            return False
+        qs = MemberAssessment.objects.using(alias).filter(
+            organization=org,
+            user_profile=user_profile,
+            assessment_type='INITIAL',
+            status='APPROVED',
+        )
+        if exclude_id:
+            qs = qs.exclude(id=exclude_id)
+        return qs.exists()
+
     def create(self, request, *args, **kwargs):
         alias, org = _resolve_db_and_org(request)
         write_ser = MemberAssessmentWriteSerializer(data=request.data)
@@ -331,6 +369,17 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             user_profile = UserProfile.objects.using(alias).filter(id=val['user_profile_id']).first()
         elif getattr(request.user, 'user_type', None) == 'MEMBER':
             user_profile = UserProfile.objects.using(alias).filter(user=request.user).first()
+
+        if val.get('assessment_type', 'INITIAL') == 'INITIAL' and self._member_has_completed_initial(alias, org, user_profile):
+            return Response(
+                {
+                    'error': (
+                        'This member has already completed their first baseline assessment test. '
+                        'Only reassessment or progress check assessments are allowed.'
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         linked_membership_id = None
         linked_entitlement_id = None
@@ -377,6 +426,7 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             branch = Branch.objects.using(alias).filter(organization=org, status='ACTIVE').first()
 
         prev_assessment = MemberAssessment.objects.using(alias).filter(id=val['previous_assessment_id']).first() if val.get('previous_assessment_id') else None
+        lead = Lead.objects.using(alias).filter(id=val['lead_id'], organization=org).first() if val.get('lead_id') else None
 
         # Safety Gate Evaluation
         health_screening = val.get('health_screening') or {}
@@ -394,17 +444,44 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             rmr, tdee, target_cal, macros = plan['rmr_kcal'], plan['tdee_kcal'], plan['daily_calorie_target'], plan['macros']
 
         func_tests = val.get('functional_tests_payload') or {}
+        cap_matrix = AssessmentEngineService.calculate_capability_matrix(func_tests)
         timeline_m = int(val.get('target_timeline_months', 3))
         freq = int(val.get('weekly_frequency_days', 3))
+        from .services_assessment_recommendation import (
+            _snapshot_from_result,
+            check_package_eligibility,
+        )
+
         match_res = AssessmentEngineService.match_system_packages(
-            organization=org, branch=branch, goal=goal, timeline_months=timeline_m, weekly_frequency=freq, db_alias=alias
+            organization=org, branch=branch, goal=goal, timeline_months=timeline_m, weekly_frequency=freq,
+            preferred_training_style=val.get('preferred_training_style', 'PILATES'),
+            screening_outcome=gate_res.get('screening_outcome', 'CLEARED'),
+            training_experience=val.get('training_experience', 'BEGINNER'),
+            perceived_barrier=val.get('perceived_barrier', ''),
+            member_confidence_score=val.get('member_confidence_score'),
+            readiness_stage=val.get('readiness_stage', ''),
+            capability_matrix=cap_matrix,
+            goal_discovery_answers=val.get('goal_discovery_answers') or {},
+            db_alias=alias,
         )
         rec_pkg = match_res.get('recommended_package')
         rec_ver = match_res.get('recommended_package_version')
+        rec_reason = match_res.get('recommendation_reason')
+        pkg_mode = 'AUTO' if rec_pkg else 'NONE'
+        pkg_selected_by = None
+        pkg_selected_at = None
         if val.get('package_id'):
-            custom_pkg = Package.objects.using(alias).filter(id=val['package_id']).first()
-            if custom_pkg:
-                rec_pkg, rec_ver = custom_pkg, custom_pkg.get_active_version()
+            custom_pkg = Package.objects.using(alias).select_related('program').filter(id=val['package_id'], organization=org).first()
+            ok, err, custom_ver, custom_ent = check_package_eligibility(
+                custom_pkg, organization=org, branch=branch, screening_outcome=gate_res.get('screening_outcome', 'CLEARED'), db_alias=alias
+            )
+            if not ok:
+                return Response({'error': err or 'Selected package is not eligible.'}, status=status.HTTP_400_BAD_REQUEST)
+            rec_pkg, rec_ver = custom_pkg, custom_ver
+            rec_reason = f"Selected by coach: {(custom_ent or {}).get('package_name') or custom_pkg.name}."
+            pkg_mode = 'MANUAL'
+            pkg_selected_by = request.user
+            pkg_selected_at = timezone.now()
 
         trainer = request.user if getattr(request.user, 'user_type', None) != 'MEMBER' else None
 
@@ -426,7 +503,7 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         age = _derive_age(dob) if dob else None
 
         assessment = MemberAssessment.objects.using(alias).create(
-            organization=org, branch=branch, user_profile=user_profile,
+            organization=org, branch=branch, user_profile=user_profile, lead=lead,
             membership_id=linked_membership_id, assessment_entitlement_id=linked_entitlement_id,
             previous_assessment=prev_assessment,
             member_date_of_birth=dob or None, member_age_years=age, member_sex=sex,
@@ -443,10 +520,14 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             resting_blood_pressure=val.get('resting_blood_pressure', ''), calculated_bmi=calc_bmi, bmr_rmr_kcal=rmr,
             tdee_kcal=tdee, daily_calorie_target=target_cal, nutrition_macros=macros, functional_tests_payload=func_tests,
             symptoms_and_safety_events=val.get('symptoms_and_safety_events') or {},
-            capability_matrix=AssessmentEngineService.calculate_capability_matrix(func_tests),
+            capability_matrix=cap_matrix,
             recommended_program=rec_pkg.program if rec_pkg else None, recommended_package=rec_pkg,
-            recommended_package_version=rec_ver, recommendation_reason=match_res.get('recommendation_reason'),
+            recommended_package_version=rec_ver, recommendation_reason=rec_reason,
             alternative_packages_payload=match_res.get('alternatives', []),
+            package_recommendation_mode=pkg_mode,
+            package_selected_by=pkg_selected_by,
+            package_selected_at=pkg_selected_at,
+            package_recommendation_snapshot=_snapshot_from_result(match_res),
             consent_body_measurements=val.get('consent_body_measurements', False),
             consent_movement_photos=val.get('consent_movement_photos', False),
             consent_ai_analysis=val.get('consent_ai_analysis', False),
@@ -456,12 +537,152 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         )
         return Response(MemberAssessmentDetailSerializer(assessment, context={'request': request}).data, status=status.HTTP_201_CREATED)
 
+    def register_lead(self, request):
+        """
+        POST /api/v1/tenant/assessments/register-lead/
+
+        Creates (or deduplicates) a CRM Lead for a walk-in / non-member at assessment intake.
+        Does NOT create a Member (UserProfile); conversion to Member happens from the Leads panel.
+        """
+        if getattr(request.user, 'user_type', None) == 'MEMBER':
+            return Response(
+                {'error': 'Permission denied. Staff role required to register a lead.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        alias, org = _resolve_db_and_org(request)
+        if not org:
+            return Response({'error': 'Organization context not resolved.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        ser = AssessmentLeadIntakeSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        val = ser.validated_data
+
+        full_name = (val['full_name'] or '').strip()
+        if not full_name:
+            return Response({'error': 'Full name is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        parts = full_name.split(None, 1)
+        first_name = parts[0]
+        last_name = parts[1] if len(parts) > 1 else ''
+
+        branch = None
+        if val.get('branch_id'):
+            branch = Branch.objects.using(alias).filter(id=val['branch_id'], organization=org).first()
+        if not branch:
+            branch = Branch.objects.using(alias).filter(organization=org, status='ACTIVE').first()
+
+        lead_source = (
+            LeadSource.objects.using(alias)
+            .filter(organization=org, code__in=['WALK_IN', 'ASSESSMENT'], status='ACTIVE')
+            .first()
+        )
+
+        extra_fields = {}
+        if val.get('gender'):
+            extra_fields['gender'] = val['gender']
+        if val.get('date_of_birth'):
+            extra_fields['date_of_birth'] = val['date_of_birth']
+        if val.get('fitness_goal'):
+            extra_fields['fitness_goal'] = val['fitness_goal']
+
+        lead = CRMLeadService.create_lead(
+            organization=org,
+            first_name=first_name,
+            last_name=last_name,
+            phone=(val['phone'] or '').strip(),
+            email=(val.get('email') or '').strip() or None,
+            branch=branch,
+            lead_source=lead_source,
+            actor_user=request.user,
+            extra_fields=extra_fields or None,
+            attribution_data={'platform': 'Assessment Intake'},
+            deduplicate=True,
+            db_alias=alias,
+        )
+
+        return Response(
+            {
+                'lead_id': str(lead.id),
+                'name': f"{lead.first_name} {lead.last_name}".strip(),
+                'phone': lead.phone_normalized or (val['phone'] or '').strip(),
+                'email': lead.email_normalized or '',
+                'gender': lead.gender or '',
+                'date_of_birth': lead.date_of_birth.isoformat() if lead.date_of_birth else None,
+                'branch_id': str(lead.branch_id) if lead.branch_id else None,
+                'current_status': lead.current_status,
+                'converted_user_profile_id': str(lead.converted_user_profile_id) if lead.converted_user_profile_id else None,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+    ALLOWED_CLEARANCE_EXTENSIONS = ('.pdf', '.png', '.jpg', '.jpeg', '.webp')
+    MAX_CLEARANCE_BYTES = 10 * 1024 * 1024
+
     def partial_update(self, request, pk=None):
         alias, org = _resolve_db_and_org(request)
         instance = self.get_object()
+        prev_status = instance.status
         write_ser = MemberAssessmentWriteSerializer(instance, data=request.data, partial=True)
         write_ser.is_valid(raise_exception=True)
+        if write_ser.validated_data.get('assessment_type') == 'INITIAL' and self._member_has_completed_initial(
+            alias, org, instance.user_profile, exclude_id=instance.id
+        ):
+            return Response(
+                {
+                    'error': (
+                        'This member has already completed their first baseline assessment test. '
+                        'Only reassessment or progress check assessments are allowed.'
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        new_outcome = write_ser.validated_data.get('screening_outcome', instance.screening_outcome)
+        clearing_halted = (
+            prev_status in ('DEFERRED', 'CANCELLED')
+            and new_outcome in ('CLEARED', 'PROCEED_WITH_MODIFICATIONS')
+        )
+        if clearing_halted:
+            reason = (
+                write_ser.validated_data.get('medical_clearance_reason')
+                or instance.medical_clearance_reason
+                or ''
+            ).strip()
+            if not reason:
+                return Response(
+                    {'error': 'Please provide a reason for clearing or modifying this deferred assessment.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        clearance_doc = request.FILES.get('medical_clearance_document')
+        if clearance_doc:
+            import os
+            ext = os.path.splitext(clearance_doc.name or '')[1].lower()
+            if ext not in self.ALLOWED_CLEARANCE_EXTENSIONS:
+                return Response(
+                    {'error': 'Unsupported file type. Upload a PDF, PNG, JPG, JPEG, or WEBP document.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if getattr(clearance_doc, 'size', 0) > self.MAX_CLEARANCE_BYTES:
+                return Response(
+                    {'error': 'Medical clearance document must be 10 MB or smaller.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         write_ser.save()
+
+        if clearance_doc:
+            instance.medical_clearance_document = clearance_doc
+
+        if clearing_halted:
+            instance.status = 'TESTING' if instance.functional_tests_payload else 'DRAFT'
+            instance.medical_clearance_updated_by = request.user
+            instance.medical_clearance_updated_at = timezone.now()
+        elif prev_status not in ('APPROVED', 'REJECTED') and new_outcome in (
+            'DEFER_MEDICAL_CLEARANCE',
+            'STOPPED_SAFETY_CONCERNS',
+        ):
+            instance.status = 'DEFERRED' if new_outcome == 'DEFER_MEDICAL_CLEARANCE' else 'CANCELLED'
 
         if instance.measured_height_cm and instance.measured_weight_kg:
             instance.calculated_bmi = Decimal(str(round(float(instance.measured_weight_kg) / ((float(instance.measured_height_cm) / 100.0) ** 2), 1)))
@@ -477,27 +698,74 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             if instance.status == 'DRAFT':
                 instance.status = 'TESTING'
 
-        # Re-match recommended package if goal or timeline/frequency was updated
-        if any(k in request.data for k in ('target_goal', 'target_timeline_months', 'target_timeline_weeks', 'weekly_frequency_days')):
-            timeline_m = instance.target_timeline_months or 3
-            freq = instance.weekly_frequency_days or 3
-            match_res = AssessmentEngineService.match_system_packages(
-                organization=org, branch=instance.branch, goal=instance.target_goal,
-                timeline_months=timeline_m, weekly_frequency=freq, db_alias=alias,
+        # Package selection & recommendation updates (preserve MANUAL coach selection!)
+        from .services_assessment_recommendation import (
+            _snapshot_from_result,
+            recommend_packages_for_assessment,
+            select_assessment_package,
+        )
+
+        explicit_pkg_id = write_ser.validated_data.get('package_id') if 'package_id' in request.data else None
+        if 'package_id' in request.data and explicit_pkg_id:
+            instance.save(using=alias)
+            try:
+                instance = select_assessment_package(
+                    instance,
+                    actor_user=request.user,
+                    mode='MANUAL',
+                    package_id=str(explicit_pkg_id),
+                    db_alias=alias,
+                )
+            except ValueError as exc:
+                return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(MemberAssessmentDetailSerializer(instance, context={'request': request}).data)
+
+        if any(
+            k in request.data
+            for k in (
+                'target_goal',
+                'target_timeline_months',
+                'target_timeline_weeks',
+                'weekly_frequency_days',
+                'preferred_training_style',
+                'goal_discovery_answers',
+                'screening_outcome',
             )
-            rec_pkg = match_res.get('recommended_package')
-            if rec_pkg:
+        ):
+            match_res = recommend_packages_for_assessment(instance, db_alias=alias)
+            instance.package_recommendation_snapshot = _snapshot_from_result(match_res)
+            instance.alternative_packages_payload = match_res.get('alternatives', [])
+            if getattr(instance, 'package_recommendation_mode', 'AUTO') == 'AUTO':
+                rec_pkg = match_res.get('recommended_package')
                 instance.recommended_package = rec_pkg
                 instance.recommended_package_version = match_res.get('recommended_package_version')
                 instance.recommendation_reason = match_res.get('recommendation_reason')
-                instance.alternative_packages_payload = match_res.get('alternatives', [])
                 instance.recommended_program = rec_pkg.program if rec_pkg else None
+                if not rec_pkg:
+                    instance.package_recommendation_mode = 'NONE'
 
         instance.save(using=alias)
         return Response(MemberAssessmentDetailSerializer(instance, context={'request': request}).data)
 
     def retrieve(self, request, pk=None):
-        return Response(MemberAssessmentDetailSerializer(self.get_object(), context={'request': request}).data)
+        instance = self.get_object()
+        if getattr(request.user, 'user_type', None) == 'MEMBER':
+            from .serializers_assessment import MemberAssessmentPortalReportSerializer
+            return Response(MemberAssessmentPortalReportSerializer(instance, context={'request': request}).data)
+        return Response(MemberAssessmentDetailSerializer(instance, context={'request': request}).data)
+
+    def my_report(self, request):
+        """GET /api/v1/tenant/assessments/my-report/ — member's own approved assessment reports."""
+        alias, org = _resolve_db_and_org(request)
+        qs = (
+            MemberAssessment.objects.using(alias)
+            .filter(organization=org, user_profile__user=request.user, status='APPROVED')
+            .select_related('branch', 'user_profile', 'conducted_by_trainer', 'recommended_package', 'previous_assessment')
+            .order_by('-reviewed_at', '-created_at')
+        )
+        from .serializers_assessment import MemberAssessmentPortalReportSerializer
+        data = MemberAssessmentPortalReportSerializer(qs, many=True, context={'request': request}).data
+        return Response({'results': data})
 
     # Field name on the request -> model attribute. The studio captures four standardised
     # views; `photo_side` stays accepted so older clients keep working, landing on the right
@@ -662,7 +930,11 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         assessment = self.get_object()
 
         from .services_transformation import (
-            TransformationError, TransformationNotPermitted, TransformationPipeline, get_renderer,
+            TransformationError,
+            TransformationNotPermitted,
+            TransformationPipeline,
+            get_renderer,
+            is_transformation_stale,
         )
 
         # Consent is a hard gate, checked up front so the member never waits on a queue for an
@@ -675,7 +947,33 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
                 'transformation_status', 'transformation_payload', 'updated_at'])
             return Response({'error': msg}, status=status.HTTP_403_FORBIDDEN)
 
+        # Idempotency guard: if a build is already queued or running, return 202 without duplicating it.
+        if assessment.transformation_status in ('QUEUED', 'GENERATING', 'PROCESSING'):
+            return Response({'status': assessment.transformation_status}, status=status.HTTP_202_ACCEPTED)
+
         renderer_name = request.data.get('renderer')
+        milestone_id = request.data.get('milestone_id')
+        milestone_ids = request.data.get('milestone_ids')
+        force_rebuild = bool(request.data.get('force', False))
+        selected_renderer = get_renderer(renderer_name)
+
+        # Reuse cached approved/reviewed preview when context hash & renderer are unchanged
+        existing_payload = dict(assessment.transformation_payload or {})
+        if (
+            not milestone_id
+            and not milestone_ids
+            and not force_rebuild
+            and assessment.transformation_status in ('APPROVED', 'COMPLETED', 'REVIEW_REQUIRED')
+            and existing_payload.get('renderer') == selected_renderer.name
+            and not is_transformation_stale(assessment)
+        ):
+            return Response({
+                'status': assessment.transformation_status,
+                'cached': True,
+                **existing_payload,
+            }, status=status.HTTP_200_OK)
+
+        gen_req_id = str(uuid.uuid4())
 
         # A three-milestone build is ~90s of hosted round-trips; holding the request open that
         # long times the browser out ("preview could not be produced") even though the server
@@ -687,17 +985,28 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         )
         if tenant_id:
             try:
+                from django.db import transaction
                 from .tasks_transformation import run_assessment_transformation
-                assessment.transformation_status = 'PROCESSING'
-                assessment.transformation_payload = {}
-                assessment.save(using=alias, update_fields=[
-                    'transformation_status', 'transformation_payload', 'updated_at'])
+                with transaction.atomic(using=alias):
+                    next_payload = dict(existing_payload) if (milestone_id or milestone_ids) else {}
+                    next_payload['generation_request_id'] = gen_req_id
+                    claimed = (
+                        MemberAssessment.objects.using(alias)
+                        .filter(pk=assessment.pk)
+                        .exclude(transformation_status__in=['QUEUED', 'GENERATING', 'PROCESSING'])
+                        .update(transformation_status='QUEUED', transformation_payload=next_payload)
+                    )
+                if not claimed:
+                    return Response({'status': 'QUEUED'}, status=status.HTTP_202_ACCEPTED)
                 run_assessment_transformation.delay(
                     tenant_id=str(tenant_id),
                     assessment_id=str(assessment.id),
                     renderer_name=renderer_name,
+                    milestone_id=milestone_id,
+                    milestone_ids=milestone_ids,
+                    generation_request_id=gen_req_id,
                 )
-                return Response({'status': 'PROCESSING'}, status=status.HTTP_202_ACCEPTED)
+                return Response({'status': 'QUEUED', 'generation_request_id': gen_req_id}, status=status.HTTP_202_ACCEPTED)
             except Exception:
                 logger.warning(
                     "Could not queue the transformation for assessment %s; building it inline.",
@@ -705,9 +1014,16 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
                 )
 
         # Fallback: no tenant on the request, or no broker reachable — build inline.
-        renderer = get_renderer(renderer_name)
+        renderer = selected_renderer
         try:
-            result = TransformationPipeline.build(assessment, renderer=renderer, db_alias=alias)
+            result = TransformationPipeline.build(
+                assessment,
+                renderer=renderer,
+                db_alias=alias,
+                milestone_id=milestone_id,
+                milestone_ids=milestone_ids,
+                generation_request_id=gen_req_id,
+            )
         except TransformationNotPermitted as exc:
             assessment.transformation_status = 'REFUSED_NO_CONSENT'
             assessment.transformation_payload = {'error': str(exc)}
@@ -721,16 +1037,14 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
                 'transformation_status', 'transformation_payload', 'updated_at'])
             return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-        accepted = result.get('accepted_count', 0)
-        if accepted == 0:
-            assessment.transformation_status = 'FAILED'
-        elif result.get('rejected'):
-            assessment.transformation_status = 'PARTIAL'
-        else:
-            assessment.transformation_status = 'COMPLETED'
+        from .tasks_transformation import resolve_aggregate_transformation_status
+
+        assessment.transformation_status = resolve_aggregate_transformation_status(result, renderer.is_generative)
 
         assessment.transformation_payload = result
         assessment.transformation_generated_at = timezone.now()
+        assessment.transformation_reviewed_by = None
+        assessment.transformation_reviewed_at = None
         assessment.save(using=alias)
 
         return Response({
@@ -738,13 +1052,112 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             **result,
         }, status=status.HTTP_200_OK)
 
+    def transformation_review(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/transformation/review/ — staff approval/removal gate."""
+        user_type = getattr(request.user, 'user_type', None)
+        is_staff = getattr(request.user, 'is_staff', False)
+        if user_type == 'MEMBER' and not is_staff:
+            return Response({'error': 'Permission denied. Staff review required.'}, status=status.HTTP_403_FORBIDDEN)
+
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        decision = (request.data.get('decision') or '').strip().upper()
+        review_notes = (request.data.get('review_notes') or '').strip()
+
+        if decision not in ('APPROVED', 'REJECTED', 'REMOVE'):
+            return Response(
+                {'error': 'decision must be APPROVED, REJECTED, or REMOVE.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if decision in ('REJECTED', 'REMOVE'):
+            assessment.transformation_status = 'NOT_GENERATED'
+            assessment.transformation_payload = {}
+            assessment.transformation_reviewed_by = request.user
+            assessment.transformation_reviewed_at = timezone.now()
+            assessment.transformation_review_notes = review_notes
+            assessment.month_1_image_url = None
+            assessment.month_2_image_url = None
+            assessment.month_3_image_url = None
+            assessment.save(using=alias)
+            return Response({'status': assessment.transformation_status}, status=status.HTTP_200_OK)
+
+        if not getattr(assessment, 'consent_image_generation', False):
+            return Response(
+                {'error': 'Cannot approve transformation preview without member consent.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        from .services_transformation import is_transformation_stale
+
+        if is_transformation_stale(assessment):
+            assessment.transformation_status = 'STALE'
+            assessment.save(using=alias, update_fields=['transformation_status', 'updated_at'])
+            return Response(
+                {'error': 'Transformation preview is stale due to updated assessment facts. Regenerate before approving.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payload = dict(assessment.transformation_payload or {})
+        milestones = dict(payload.get('milestones') or {})
+        expected_count = int(payload.get('expected_milestones') or 3)
+        if not milestones:
+            return Response({'error': 'No generated milestones available to approve.'}, status=status.HTTP_400_BAD_REQUEST)
+        if assessment.transformation_status == 'PARTIAL' or len(milestones) < expected_count or payload.get('rejected'):
+            return Response(
+                {'error': 'Cannot approve an incomplete transformation preview. Retry failed stages first.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        for ms in milestones.values():
+            if isinstance(ms, dict):
+                ms['review_status'] = 'APPROVED'
+                ms['badge_label'] = 'AI-generated illustration · Reviewed' if payload.get('is_generative') else 'Silhouette Morph · Reviewed'
+        payload['milestones'] = milestones
+        payload['review_status'] = 'APPROVED'
+
+        assessment.transformation_payload = payload
+        assessment.transformation_status = 'APPROVED'
+        assessment.transformation_reviewed_by = request.user
+        assessment.transformation_reviewed_at = timezone.now()
+        assessment.transformation_review_notes = review_notes
+        assessment.save(using=alias)
+
+        return Response({
+            'status': assessment.transformation_status,
+            'reviewed_at': assessment.transformation_reviewed_at.isoformat(),
+            **payload,
+        }, status=status.HTTP_200_OK)
+
     def transformation_status_view(self, request, pk=None):
         """GET /api/v1/tenant/assessments/<id>/transformation/ — what was produced, and how."""
         assessment = self.get_object()
+        user_type = getattr(request.user, 'user_type', None)
+        is_staff = getattr(request.user, 'is_staff', False)
+
+        from .services_media import build_signed_media_url
+        from .services_transformation import is_transformation_stale
+
+        effective_status = assessment.transformation_status
+        if effective_status in ('APPROVED', 'COMPLETED', 'REVIEW_REQUIRED') and is_transformation_stale(assessment):
+            effective_status = 'STALE'
+
+        baseline_url = None
+        if getattr(assessment, 'photo_front', None) and getattr(assessment.photo_front, 'name', None):
+            baseline_url = build_signed_media_url(assessment.photo_front.name)
+        elif getattr(assessment, 'photo_front_url', None):
+            baseline_url = assessment.photo_front_url
+
         payload = dict(assessment.transformation_payload or {})
+        is_gen = bool(payload.get('is_generative', False))
+        if user_type == 'MEMBER' and not is_staff:
+            allowed_statuses = ('APPROVED',) if is_gen else ('APPROVED', 'COMPLETED')
+            if not assessment.consent_image_generation or effective_status not in allowed_statuses:
+                return Response({'status': effective_status, 'milestones': {}}, status=status.HTTP_200_OK)
+            for secret_key in ('cost_per_image_usd', 'error', 'rejected', 'rejected_diagnostics', 'generation_request_id'):
+                payload.pop(secret_key, None)
         milestones = payload.get('milestones')
         if isinstance(milestones, dict):
-            from .services_media import build_signed_media_url
             signed_milestones = {}
             for key, val in milestones.items():
                 if isinstance(val, dict) and val.get('url'):
@@ -764,7 +1177,8 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             payload['milestones'] = signed_milestones
 
         return Response({
-            'status': assessment.transformation_status,
+            'status': effective_status,
+            'baseline_url': baseline_url,
             'generated_at': assessment.transformation_generated_at.isoformat()
                             if assessment.transformation_generated_at else None,
             **payload,
@@ -780,6 +1194,56 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
         """
         from .assessment_test_library import library_payload
         return Response(library_payload(), status=status.HTTP_200_OK)
+
+    def estimate_timeline(self, request):
+        """
+        POST /api/v1/tenant/assessments/estimate-timeline/
+
+        Non-mutating preview of the goal-driven days estimate and 3 dynamic checkpoints.
+        Uses calculate_metabolic_nutrition_plan when weight + height are supplied so the
+        preview matches the server's TDEE and calorie target without double-counting activity.
+        """
+        ser = TimelineEstimatePreviewSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        val = ser.validated_data
+
+        tdee_kcal = val.get('tdee_kcal')
+        daily_calorie_target = val.get('daily_calorie_target')
+        wt = val.get('current_weight_kg')
+        ht = val.get('current_height_cm')
+        goal = val.get('target_goal', 'POSTURE_ALIGNMENT')
+
+        if (tdee_kcal is None or daily_calorie_target is None) and wt and ht:
+            plan = calculate_metabolic_nutrition_plan(
+                weight_kg=float(wt),
+                height_cm=float(ht),
+                age=val.get('age_years'),
+                sex=val.get('member_sex') or None,
+                activity_level=val.get('activity_level') or 'MODERATELY_ACTIVE',
+                goal=goal,
+            )
+            tdee_kcal = plan['tdee_kcal']
+            daily_calorie_target = plan['daily_calorie_target']
+
+        from .services_assessment_timeline import estimate_timeline as compute_timeline
+        est = compute_timeline(
+            goal=goal,
+            current_weight_kg=wt,
+            target_weight_kg=val.get('target_weight_kg'),
+            current_waist_cm=val.get('current_waist_cm'),
+            tdee_kcal=tdee_kcal,
+            daily_calorie_target=daily_calorie_target,
+            target_metric=val.get('target_metric', ''),
+            baseline_value=val.get('baseline_value'),
+            target_value=val.get('target_value'),
+            target_unit=val.get('target_unit', ''),
+            weekly_frequency_days=val.get('weekly_frequency_days', 3),
+            committed_weeks=val.get('committed_weeks'),
+            screening_outcome=val.get('screening_outcome') or None,
+            health_screening=val.get('health_screening') or {},
+            age_years=val.get('age_years'),
+        )
+        return Response(est, status=status.HTTP_200_OK)
 
     def scan_status_view(self, request, pk=None):
         """
@@ -874,9 +1338,30 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
             )
         alias, org = _resolve_db_and_org(request)
         assessment = self.get_object()
+        if assessment.recommended_package_id:
+            from .services_assessment_recommendation import check_package_eligibility
+            ok, err, _, _ = check_package_eligibility(
+                assessment.recommended_package,
+                organization=org,
+                branch=assessment.branch,
+                screening_outcome=getattr(assessment, 'par_q_outcome', '') or '',
+                ver=assessment.recommended_package_version,
+                db_alias=alias,
+            )
+            if not ok:
+                return Response(
+                    {'error': err or 'Selected package is no longer eligible for approval.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         app_ser = AssessmentApprovalSerializer(data=request.data)
         app_ser.is_valid(raise_exception=True)
         val = app_ser.validated_data
+        if not getattr(assessment, 'timeline_snapshot', None):
+            from .services_assessment_timeline import timeline_for_assessment
+            assessment.timeline_snapshot = timeline_for_assessment(
+                assessment, getattr(assessment, 'previous_assessment', None)
+            )
+            assessment.save(using=alias, update_fields=['timeline_snapshot', 'updated_at'])
         approved = AssessmentEngineService.approve_and_dispatch(
             assessment=assessment, reviewer_user=request.user, coach_notes=val.get('coach_notes'),
             workout_prescription=val.get('workout_prescription'), diet_prescription=val.get('diet_prescription'),
@@ -892,6 +1377,243 @@ class AssessmentSessionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get'])
     def comparison(self, request, pk=None):
         return Response(compare_assessments(self.get_object()))
+
+    def food_search(self, request):
+        """GET /api/v1/tenant/assessments/food-search/?q=... — local FoodItem + optional USDA FDC cache."""
+        alias, org = _resolve_db_and_org(request)
+        q = (request.query_params.get('q') or '').strip()
+        from .services_assessment_nutrition import search_food_catalog
+        return Response({'results': search_food_catalog(q, db_alias=alias, org=org)}, status=status.HTTP_200_OK)
+
+    def generate_nutrition(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/nutrition/generate/ — builds a 15-day starter draft."""
+        user_type = getattr(request.user, 'user_type', None)
+        is_staff = getattr(request.user, 'is_staff', False)
+        if user_type == 'MEMBER' and not is_staff:
+            return Response({'error': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        use_ai = bool(request.data.get('use_ai', False))
+        from .services_assessment_nutrition import generate_fifteen_day_plan
+        generate_fifteen_day_plan(assessment, db_alias=alias, use_ai=use_ai)
+        return Response(MemberAssessmentDetailSerializer(assessment, context={'request': request}).data)
+
+    def review_nutrition(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/nutrition/review/ — qualified staff approval gate."""
+        user_type = getattr(request.user, 'user_type', None)
+        is_staff = getattr(request.user, 'is_staff', False)
+        if user_type == 'MEMBER' and not is_staff:
+            return Response(
+                {'error': 'Permission denied. Only qualified staff can approve nutrition plans.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        ser = NutritionPlanReviewSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        val = ser.validated_data
+        from .services_assessment_nutrition import review_nutrition_plan
+        try:
+            updated = review_nutrition_plan(
+                assessment,
+                reviewer_user=request.user,
+                decision=val['decision'],
+                review_notes=val.get('review_notes', ''),
+                db_alias=alias,
+            )
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(MemberAssessmentDetailSerializer(updated, context={'request': request}).data)
+
+    def nutrition_lifecycle(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/nutrition/lifecycle/ — onboarding transitions & check-ins."""
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        ser = NutritionOnboardingLifecycleSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        val = ser.validated_data
+        from .services_assessment_nutrition import transition_onboarding
+        try:
+            updated = transition_onboarding(
+                assessment,
+                actor_user=request.user,
+                target_status=val.get('target_status'),
+                checkin_note=val.get('checkin_note', ''),
+                checkin_day=val.get('checkin_day'),
+                followup_opt_in=val.get('followup_opt_in'),
+                consultation_booked=val.get('consultation_booked'),
+                paid_membership_id=str(val['paid_membership_id']) if val.get('paid_membership_id') else None,
+                db_alias=alias,
+            )
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(MemberAssessmentDetailSerializer(updated, context={'request': request}).data)
+
+    def sales_outcome(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/sales-outcome/ — records objection & CRM sales outcome."""
+        user_type = getattr(request.user, 'user_type', None)
+        is_staff = getattr(request.user, 'is_staff', False)
+        if user_type == 'MEMBER' and not is_staff:
+            return Response(
+                {'error': 'Only staff may record assessment sales outcomes.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        from .serializers_assessment import AssessmentSalesOutcomeSerializer
+        from .services_assessment_sales import record_sales_outcome
+        ser = AssessmentSalesOutcomeSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        val = ser.validated_data
+        updated = record_sales_outcome(
+            assessment,
+            actor_user=request.user,
+            sales_outcome=val['sales_outcome'],
+            primary_objection=val.get('primary_objection', 'NONE'),
+            objection_notes=val.get('objection_notes', ''),
+            sales_outcome_notes=val.get('sales_outcome_notes', ''),
+            followup_date=val.get('followup_date'),
+            db_alias=alias,
+        )
+        return Response(MemberAssessmentDetailSerializer(updated, context={'request': request}).data)
+
+    def generate_commitment(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/commitment/generate/ — generates deterministic or AI-polished draft."""
+        if getattr(request.user, 'user_type', None) == 'MEMBER' and not getattr(request.user, 'is_staff', False):
+            return Response({'error': 'Only staff may generate commitment summaries.'}, status=status.HTTP_403_FORBIDDEN)
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        use_ai = bool(request.data.get('use_ai', False))
+        from .services_assessment_commitment import generate_commitment_draft
+        updated = generate_commitment_draft(assessment, db_alias=alias, use_ai=use_ai)
+        return Response(MemberAssessmentDetailSerializer(updated, context={'request': request}).data)
+
+    def commitment_event(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/commitment/event/ — idempotent presentation tracking (no lead status change)."""
+        if getattr(request.user, 'user_type', None) == 'MEMBER' and not getattr(request.user, 'is_staff', False):
+            return Response({'error': 'Only staff may record commitment presentation events.'}, status=status.HTTP_403_FORBIDDEN)
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        from .serializers_assessment import CommitmentPresentationEventSerializer
+        from .services_assessment_sales import record_commitment_presentation
+        ser = CommitmentPresentationEventSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        val = ser.validated_data
+        result = record_commitment_presentation(
+            assessment,
+            actor_user=request.user,
+            event_type=val['event_type'],
+            note=val.get('note', ''),
+            db_alias=alias,
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+    def recommendations(self, request, pk=None):
+        """GET /api/v1/tenant/assessments/<id>/recommendations/ — live ranked recommendations & staleness."""
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        is_member = getattr(request.user, 'user_type', None) == 'MEMBER' and not getattr(request.user, 'is_staff', False)
+        from .services_assessment_recommendation import (
+            is_recommendation_stale,
+            recommend_packages_for_assessment,
+        )
+        res = recommend_packages_for_assessment(assessment, db_alias=alias)
+        recs = []
+        for card in res['recommendations']:
+            c = dict(card)
+            if is_member:
+                c.pop('staff_details', None)
+            recs.append(c)
+        return Response({
+            'schema_version': res['schema_version'],
+            'scoring_version': res['scoring_version'],
+            'generated_at': res['generated_at'],
+            'source_hash': res['source_hash'],
+            'status': res['status'],
+            'mode': getattr(assessment, 'package_recommendation_mode', 'AUTO'),
+            'is_stale': is_recommendation_stale(assessment, db_alias=alias),
+            'selected_package_id': str(assessment.recommended_package_id) if assessment.recommended_package_id else None,
+            'selected_package_version_id': str(assessment.recommended_package_version_id) if assessment.recommended_package_version_id else None,
+            'recommendation_reason': res['recommendation_reason'],
+            'recommendations': recs,
+        })
+
+    def select_package(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/select-package/ — AUTO, MANUAL, or NONE override."""
+        if getattr(request.user, 'user_type', None) == 'MEMBER' and not getattr(request.user, 'is_staff', False):
+            return Response({'error': 'Only staff may select assessment packages.'}, status=status.HTTP_403_FORBIDDEN)
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        from .serializers_assessment import AssessmentSelectPackageSerializer
+        from .services_assessment_recommendation import select_assessment_package
+        ser = AssessmentSelectPackageSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        val = ser.validated_data
+        try:
+            updated = select_assessment_package(
+                assessment,
+                actor_user=request.user,
+                mode=val['mode'],
+                package_id=str(val['package_id']) if val.get('package_id') else None,
+                selection_reason=val.get('selection_reason', ''),
+                db_alias=alias,
+            )
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(MemberAssessmentDetailSerializer(updated, context={'request': request}).data)
+
+    def review_commitment(self, request, pk=None):
+        """POST /api/v1/tenant/assessments/<id>/commitment/review/ — staff review & approval."""
+        if getattr(request.user, 'user_type', None) == 'MEMBER' and not getattr(request.user, 'is_staff', False):
+            return Response({'error': 'Only staff may review commitment summaries.'}, status=status.HTTP_403_FORBIDDEN)
+        alias, _ = _resolve_db_and_org(request)
+        assessment = self.get_object()
+        from .serializers_assessment import CommitmentReviewSerializer
+        from .services_assessment_commitment import (
+            approve_commitment_summary,
+            validate_commitment_summary,
+        )
+        ser = CommitmentReviewSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        val = ser.validated_data
+        overrides = {
+            k: val[k]
+            for k in ('personalized_headline', 'personal_why_message', 'transformation_vision_message')
+            if val.get(k)
+        }
+        if val['decision'] == 'APPROVED':
+            try:
+                updated = approve_commitment_summary(
+                    assessment,
+                    reviewer_user=request.user,
+                    overrides=overrides or None,
+                    db_alias=alias,
+                )
+            except ValueError as exc:
+                return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(MemberAssessmentDetailSerializer(updated, context={'request': request}).data)
+
+        # DRAFT decision: apply overrides if any and keep status DRAFT
+        summary = dict(assessment.commitment_summary or {})
+        if not summary:
+            return Response({'error': 'Generate a commitment draft first.'}, status=status.HTTP_400_BAD_REQUEST)
+        if overrides.get('personalized_headline'):
+            summary['personalized_headline'] = overrides['personalized_headline'].strip()
+        if overrides.get('personal_why_message'):
+            summary['personal_why'] = {**dict(summary.get('personal_why') or {}), 'message': overrides['personal_why_message'].strip()}
+        if overrides.get('transformation_vision_message'):
+            summary['transformation_vision'] = {
+                **dict(summary.get('transformation_vision') or {}),
+                'message': overrides['transformation_vision_message'].strip(),
+            }
+        try:
+            validate_commitment_summary(summary)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        assessment.commitment_summary = summary
+        assessment.commitment_status = 'DRAFT'
+        assessment.save(using=alias, update_fields=['commitment_summary', 'commitment_status', 'updated_at'])
+        return Response(MemberAssessmentDetailSerializer(assessment, context={'request': request}).data)
 
 
 class AssessmentProgressionViewSet(viewsets.ModelViewSet):
@@ -996,11 +1718,39 @@ class StudioScreenPairingView(APIView):
                     if e.entitlement_type in ['HOME_BRANCH_SESSION', 'CLASS_SESSION', 'PERSONAL_TRAINING_SESSION', 'OPEN_ACCESS']:
                         sessions = 365 if e.is_unlimited else int(e.allocated_units or 0)
 
+        approved_timeline = getattr(assessment, 'timeline_snapshot', None) or None
+        if not approved_timeline:
+            try:
+                from .services_assessment_timeline import timeline_for_assessment
+                approved_timeline = timeline_for_assessment(assessment, getattr(assessment, 'previous_assessment', None))
+            except Exception:
+                approved_timeline = None
+
+        nutrition_summary = None
+        if getattr(assessment, 'nutrition_plan_status', None) == 'APPROVED':
+            plan_data = assessment.fifteen_day_nutrition_plan or {}
+            nutrition_summary = {
+                'status': 'APPROVED',
+                'dietary_preference': assessment.dietary_preference or 'UNSPECIFIED',
+                'daily_target': plan_data.get('daily_target') or {},
+                'disclaimer': plan_data.get('disclaimer') or '',
+            }
+
+        from .services_assessment_commitment import get_effective_commitment_status
+        _db_alias = getattr(getattr(assessment, '_state', None), 'db', None) or 'default'
+        commitment_status = get_effective_commitment_status(assessment, db_alias=_db_alias)
+        commitment_summary = assessment.commitment_summary if commitment_status == 'APPROVED' else None
+
         return {
             'id': str(assessment.id), 'status': assessment.status, 'member_name': assessment.member_name,
             'is_approved': True, 'connected': True, 'target_goal': assessment.get_target_goal_display(),
             'stated_goal_outcome': assessment.stated_goal_outcome, 'timeline_weeks': assessment.target_timeline_weeks,
-            'timeline_months': assessment.target_timeline_months, 'posture_score': float(assessment.posture_score or 0),
+            'timeline_months': assessment.target_timeline_months,
+            'timeline_estimate': approved_timeline,
+            'nutrition_summary': nutrition_summary,
+            'commitment_status': commitment_status,
+            'commitment_summary': commitment_summary,
+            'posture_score': float(assessment.posture_score or 0),
             'capability_matrix': assessment.capability_matrix or {},
             'recommended_package': {
                 'name': rec_pkg.name if rec_pkg else 'Tailored Studio Plan',

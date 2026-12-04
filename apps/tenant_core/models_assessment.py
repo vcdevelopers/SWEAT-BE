@@ -76,12 +76,18 @@ class MemberAssessment(models.Model):
 
     GOAL_CHOICES = [
         ('FAT_LOSS', 'Fat Loss & Leanness'),
+        ('WEIGHT_GAIN', 'Weight Gain'),
+        ('MUSCLE_BUILDING', 'Muscle Building & Hypertrophy'),
+        ('ABDOMINAL_DEFINITION', 'Abdominal Definition & Core Tone'),
+        ('BODY_RECOMPOSITION', 'Body Recomposition'),
         ('POSTURE_ALIGNMENT', 'Posture & Spine Alignment'),
         ('HYPERTROPHY_GLUTES', 'Lower Body & Glutes Toning'),
         ('STRENGTH_CONDITIONING', 'Strength & Conditioning'),
+        ('ENDURANCE', 'Endurance & Stamina'),
         ('ATHLETIC_PERFORMANCE', 'Athletic Performance & Stamina'),
         ('MOBILITY_LONGEVITY', 'Mobility, Flexibility & Healthy Ageing'),
         ('GENERAL_FITNESS', 'General Health & Wellbeing'),
+        ('CUSTOM', 'Custom Measurable Goal'),
     ]
 
     SCREENING_OUTCOME_CHOICES = [
@@ -151,6 +157,11 @@ class MemberAssessment(models.Model):
     # Goals & Outcomes
     target_goal = models.CharField(max_length=40, choices=GOAL_CHOICES, default='POSTURE_ALIGNMENT')
     stated_goal_outcome = models.TextField(null=True, blank=True, help_text="Member's own words of what they want to achieve")
+    target_metric = models.CharField(max_length=40, blank=True, default='', help_text="Measurable target metric key (e.g. weight_kg, waist_cm, reps, duration_sec)")
+    baseline_value = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True, help_text="Baseline value for the chosen target_metric")
+    target_value = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True, help_text="Goal target value for the chosen target_metric")
+    target_unit = models.CharField(max_length=20, blank=True, default='', help_text="Unit for target_value (e.g. kg, cm, reps, sec, km)")
+    timeline_snapshot = models.JSONField(default=dict, blank=True, help_text="Frozen timeline estimate & milestones captured at approval")
     target_timeline_months = models.PositiveIntegerField(default=3, help_text="Committed duration in months")
     target_timeline_weeks = models.PositiveIntegerField(default=12, help_text="Committed duration in weeks")
     weekly_frequency_days = models.PositiveIntegerField(default=3, help_text="Planned workout days per week")
@@ -168,6 +179,18 @@ class MemberAssessment(models.Model):
     )
     screening_outcome = models.CharField(max_length=35, choices=SCREENING_OUTCOME_CHOICES, default='CLEARED')
     screening_coach_notes = models.TextField(null=True, blank=True, help_text="Restrictions, modifications, or physician follow-up")
+    medical_clearance_reason = models.TextField(
+        blank=True, default='',
+        help_text="Reason documented when overriding a deferred/stopped assessment to cleared or modified"
+    )
+    medical_clearance_document = models.FileField(
+        upload_to='assessments/clearances/%Y/%m/', null=True, blank=True,
+        help_text="Optional doctor NOC, medical clearance letter, or signed member agreement"
+    )
+    medical_clearance_updated_by = models.ForeignKey(
+        TenantUser, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    medical_clearance_updated_at = models.DateTimeField(null=True, blank=True)
 
     # =========================================================================
     # SECTION 3: BASELINE BODY, VITALS & METABOLIC ESTIMATES
@@ -290,6 +313,22 @@ class MemberAssessment(models.Model):
     recommendation_reason = models.TextField(null=True, blank=True)
     alternative_packages_payload = models.JSONField(default=list, blank=True)
 
+    # Recommendation Engine (R2-R5): override preservation & versioned snapshot
+    PACKAGE_RECOMMENDATION_MODE_CHOICES = [
+        ('AUTO', 'Automatic recommendation'),
+        ('MANUAL', 'Manual coach selection'),
+        ('NONE', 'No package selected'),
+    ]
+    package_recommendation_mode = models.CharField(
+        max_length=16, choices=PACKAGE_RECOMMENDATION_MODE_CHOICES, default='AUTO'
+    )
+    package_selected_by = models.ForeignKey(
+        TenantUser, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    package_selected_at = models.DateTimeField(null=True, blank=True)
+    package_selection_reason = models.TextField(blank=True, default='')
+    package_recommendation_snapshot = models.JSONField(default=dict, blank=True)
+
     # Transformation Milestones (Shown on Studio TV display only after approval)
     month_1_image_url = models.CharField(max_length=500, null=True, blank=True)
     month_2_image_url = models.CharField(max_length=500, null=True, blank=True)
@@ -301,14 +340,27 @@ class MemberAssessment(models.Model):
     # be shown - so a coach can always answer "where did this picture come from".
     TRANSFORMATION_STATUS_CHOICES = [
         ('NOT_REQUESTED', 'Not requested'),
+        ('NOT_GENERATED', 'Not generated'),
+        ('QUEUED', 'Queued for generation'),
+        ('GENERATING', 'Generating preview'),
+        ('PROCESSING', 'Processing preview'),
+        ('REVIEW_REQUIRED', 'Generated — awaiting staff review'),
+        ('APPROVED', 'Reviewed and approved'),
         ('COMPLETED', 'Preview generated'),
         ('PARTIAL', 'Some milestones rejected by verification'),
         ('FAILED', 'Preview could not be produced'),
+        ('STALE', 'Outdated — assessment facts changed'),
         ('REFUSED_NO_CONSENT', 'Member did not consent to a generated preview'),
     ]
     transformation_status = models.CharField(max_length=30, choices=TRANSFORMATION_STATUS_CHOICES, default='NOT_REQUESTED')
     transformation_payload = models.JSONField(default=dict, blank=True)
     transformation_generated_at = models.DateTimeField(null=True, blank=True)
+    transformation_reviewed_by = models.ForeignKey(
+        'TenantUser', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='reviewed_transformation_assessments',
+    )
+    transformation_reviewed_at = models.DateTimeField(null=True, blank=True)
+    transformation_review_notes = models.TextField(blank=True, default='')
 
     # =========================================================================
     # COACH REVIEW & UNLOCK GATE
@@ -322,8 +374,137 @@ class MemberAssessment(models.Model):
     coach_areas_to_develop = models.TextField(null=True, blank=True)
     workout_prescription = models.TextField(null=True, blank=True)
     diet_prescription = models.TextField(null=True, blank=True)
+
+    # =========================================================================
+    # PHASE 2: 15-DAY NUTRITION ONBOARDING & REVIEWED STARTER GUIDANCE
+    # =========================================================================
+    DIETARY_PREFERENCE_CHOICES = [
+        ('VEGETARIAN', 'Vegetarian'),
+        ('NON_VEGETARIAN', 'Non-Vegetarian'),
+        ('VEGAN', 'Vegan'),
+        ('EGGETARIAN', 'Eggetarian'),
+        ('OTHER', 'Other'),
+    ]
+    ALLERGY_STATUS_CHOICES = [
+        ('UNKNOWN', 'Unknown / Not yet asked'),
+        ('NONE_REPORTED', 'None reported'),
+        ('HAS_ALLERGIES', 'Allergies or intolerances reported'),
+    ]
+    NUTRITION_PLAN_STATUS_CHOICES = [
+        ('NOT_GENERATED', 'Not generated'),
+        ('DRAFT', 'Draft (Pending review)'),
+        ('REVIEW_REQUIRED', 'Review required before publication'),
+        ('NEEDS_CHANGES', 'Needs changes'),
+        ('APPROVED', 'Approved for sharing'),
+        ('UNAVAILABLE', 'Unavailable (Missing required measurements)'),
+    ]
+    NUTRITION_ONBOARDING_STATUS_CHOICES = [
+        ('NOT_OFFERED', 'Not offered'),
+        ('OFFERED', 'Offered'),
+        ('ACCEPTED', 'Accepted (Pending activation)'),
+        ('ACTIVE', 'Active (15-day period running)'),
+        ('COMPLETED', 'Completed'),
+        ('DECLINED', 'Declined'),
+        ('CANCELLED', 'Cancelled'),
+    ]
+
+    dietary_preference = models.CharField(max_length=30, choices=DIETARY_PREFERENCE_CHOICES, blank=True, default='')
+    allergies_status = models.CharField(max_length=20, choices=ALLERGY_STATUS_CHOICES, default='UNKNOWN')
+    food_allergies = models.JSONField(default=list, blank=True)
+    foods_to_avoid = models.TextField(blank=True, default='')
+    meal_timing_notes = models.TextField(blank=True, default='')
+
+    nutrition_plan_status = models.CharField(max_length=30, choices=NUTRITION_PLAN_STATUS_CHOICES, default='NOT_GENERATED')
+    fifteen_day_nutrition_plan = models.JSONField(default=dict, blank=True)
+    nutrition_plan_reviewed_by = models.ForeignKey(
+        TenantUser, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    nutrition_plan_reviewed_at = models.DateTimeField(null=True, blank=True)
+    nutrition_plan_review_notes = models.TextField(blank=True, default='')
+
+    nutrition_onboarding_status = models.CharField(
+        max_length=30, choices=NUTRITION_ONBOARDING_STATUS_CHOICES, default='NOT_OFFERED'
+    )
+    nutrition_onboarding_started_at = models.DateTimeField(null=True, blank=True)
+    nutrition_onboarding_end_date = models.DateField(null=True, blank=True)
+    nutrition_onboarding_checkins = models.JSONField(default=list, blank=True)
+    nutrition_followup_opt_in = models.BooleanField(default=True)
+    nutrition_followup_task_id = models.UUIDField(null=True, blank=True)
+    nutrition_consultation_booked = models.BooleanField(default=False)
+    nutrition_paid_membership = models.ForeignKey(
+        Membership, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
     whatsapp_dispatch_status = models.CharField(max_length=30, default='NOT_REQUESTED')
     reassessment_interval_weeks = models.PositiveIntegerField(default=6)
+
+    # =========================================================================
+    # PHASE 3: MOTIVATIONAL DISCOVERY, OBJECTION GUIDE & CRM SALES OUTCOMES
+    # =========================================================================
+    READINESS_STAGE_CHOICES = [
+        ('EXPLORING', 'Exploring options'),
+        ('READY_THIS_WEEK', 'Ready to start this week'),
+        ('NEEDS_TIME', 'Needs time to decide'),
+        ('PRICE_SENSITIVE', 'Budget / price sensitive'),
+    ]
+    OBJECTION_CHOICES = [
+        ('NONE', 'No objection raised'),
+        ('PRICE', 'Price / budget concern'),
+        ('TIME', 'Time / schedule constraint'),
+        ('COMMITMENT', 'Long-term commitment concern'),
+        ('PAST_INJURY', 'Fear of injury / past setback'),
+        ('NEEDS_SPOUSE_APPROVAL', 'Needs family / partner discussion'),
+        ('OTHER', 'Other objection'),
+    ]
+    SALES_OUTCOME_CHOICES = [
+        ('PENDING', 'Pending decision'),
+        ('CONVERTED_MEMBERSHIP', 'Converted to membership'),
+        ('PAYMENT_PENDING', 'Payment pending / link sent'),
+        ('TRIAL_OR_CONSULT_BOOKED', 'Trial or consultation booked'),
+        ('FOLLOW_UP_SCHEDULED', 'Follow-up scheduled'),
+        ('DECLINED_PRICE', 'Declined — price'),
+        ('DECLINED_TIMING', 'Declined — timing'),
+        ('NOT_INTERESTED', 'Not interested'),
+    ]
+
+    motivation_why = models.TextField(blank=True, default='')
+    past_attempts_summary = models.TextField(blank=True, default='')
+    readiness_stage = models.CharField(
+        max_length=30, choices=READINESS_STAGE_CHOICES, blank=True, default=''
+    )
+    goal_discovery_answers = models.JSONField(default=dict, blank=True)
+    primary_objection = models.CharField(
+        max_length=40, choices=OBJECTION_CHOICES, default='NONE'
+    )
+    objection_notes = models.TextField(blank=True, default='')
+    sales_outcome = models.CharField(
+        max_length=40, choices=SALES_OUTCOME_CHOICES, default='PENDING'
+    )
+    sales_outcome_notes = models.TextField(blank=True, default='')
+    sales_outcome_recorded_by = models.ForeignKey(
+        TenantUser, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    sales_outcome_recorded_at = models.DateTimeField(null=True, blank=True)
+    sales_followup_date = models.DateField(null=True, blank=True)
+    sales_followup_task_id = models.UUIDField(null=True, blank=True)
+
+    # =========================================================================
+    # PHASE 4 ENHANCEMENT: PERSONALIZED TRANSFORMATION COMMITMENT ENGINE
+    # =========================================================================
+    COMMITMENT_STATUS_CHOICES = [
+        ('NOT_GENERATED', 'Not generated'),
+        ('DRAFT', 'Draft (Pending review)'),
+        ('APPROVED', 'Approved for sharing'),
+        ('STALE', 'Stale (Source facts changed; regenerate required)'),
+    ]
+
+    commitment_status = models.CharField(
+        max_length=20, choices=COMMITMENT_STATUS_CHOICES, default='NOT_GENERATED', db_index=True
+    )
+    commitment_summary = models.JSONField(default=dict, blank=True)
+    commitment_reviewed_by = models.ForeignKey(
+        TenantUser, on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    commitment_reviewed_at = models.DateTimeField(null=True, blank=True)
 
     # Consents (Section 16 - Opt-in defaults to False)
     consent_body_measurements = models.BooleanField(default=False)

@@ -119,10 +119,11 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
 
     def get_timeline_estimate(self, obj):
         """
-        A week range rather than a date. The specification forbids promising a result by a
-        fixed date, and requires the range be recalculated at reassessment from the member's
-        own trend.
+        A day/week range rather than a date. Approved records return their frozen
+        timeline_snapshot so historical estimates never silently drift.
         """
+        if getattr(obj, 'status', None) == 'APPROVED' and getattr(obj, 'timeline_snapshot', None):
+            return obj.timeline_snapshot
         try:
             from .services_assessment_timeline import timeline_for_assessment
             return timeline_for_assessment(obj, getattr(obj, 'previous_assessment', None))
@@ -138,6 +139,14 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
     recommended_package = serializers.SerializerMethodField()
     alternatives = serializers.SerializerMethodField()
     signed_off_by_name = serializers.SerializerMethodField()
+    nutrition_plan_reviewed_by_name = serializers.SerializerMethodField()
+    objection_guide = serializers.SerializerMethodField()
+    sales_outcome_recorded_by_name = serializers.SerializerMethodField()
+    commitment_status = serializers.SerializerMethodField()
+    commitment_reviewed_by_name = serializers.SerializerMethodField()
+    package_selected_by_name = serializers.SerializerMethodField()
+    medical_clearance_document_url = serializers.SerializerMethodField()
+    medical_clearance_updated_by_name = serializers.SerializerMethodField()
     photos = serializers.SerializerMethodField()
     photo_front_url = serializers.SerializerMethodField()
     photo_side_url = serializers.SerializerMethodField()
@@ -162,6 +171,10 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
             'preferred_training_style',
             'target_goal',
             'stated_goal_outcome',
+            'target_metric',
+            'baseline_value',
+            'target_value',
+            'target_unit',
             'target_timeline_months',
             'target_timeline_weeks',
             'weekly_frequency_days',
@@ -172,6 +185,10 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
             'health_screening',
             'screening_outcome',
             'screening_coach_notes',
+            'medical_clearance_reason',
+            'medical_clearance_document_url',
+            'medical_clearance_updated_at',
+            'medical_clearance_updated_by_name',
             # Vitals
             'vitals',
             # Movement Battery
@@ -181,6 +198,10 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
             # Catalog Recommendations
             'recommended_package',
             'alternatives',
+            'package_recommendation_mode',
+            'package_selected_by_name',
+            'package_selected_at',
+            'package_selection_reason',
             # Consents
             'consent_body_measurements',
             'consent_movement_photos',
@@ -210,7 +231,44 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
             'coach_areas_to_develop',
             'workout_prescription',
             'diet_prescription',
+            'dietary_preference',
+            'allergies_status',
+            'food_allergies',
+            'foods_to_avoid',
+            'meal_timing_notes',
+            'nutrition_plan_status',
+            'fifteen_day_nutrition_plan',
+            'nutrition_plan_reviewed_by_name',
+            'nutrition_plan_reviewed_at',
+            'nutrition_plan_review_notes',
+            'nutrition_onboarding_status',
+            'nutrition_onboarding_started_at',
+            'nutrition_onboarding_end_date',
+            'nutrition_onboarding_checkins',
+            'nutrition_followup_opt_in',
+            'nutrition_followup_task_id',
+            'nutrition_consultation_booked',
+            'nutrition_paid_membership',
             'reassessment_interval_weeks',
+            # Phase 3: Motivational Discovery, Objection Guide & CRM Sales Outcomes
+            'motivation_why',
+            'past_attempts_summary',
+            'readiness_stage',
+            'goal_discovery_answers',
+            'primary_objection',
+            'objection_notes',
+            'objection_guide',
+            'sales_outcome',
+            'sales_outcome_notes',
+            'sales_outcome_recorded_by_name',
+            'sales_outcome_recorded_at',
+            'sales_followup_date',
+            'sales_followup_task_id',
+            # Phase 4 Enhancement: Commitment Engine
+            'commitment_status',
+            'commitment_summary',
+            'commitment_reviewed_by_name',
+            'commitment_reviewed_at',
             # Media
             'photos',
             'photo_front_url',
@@ -288,6 +346,51 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
             return f"{obj.coach_signed_off_by.first_name} {obj.coach_signed_off_by.last_name}".strip()
         return ''
 
+    def get_nutrition_plan_reviewed_by_name(self, obj) -> str:
+        u = getattr(obj, 'nutrition_plan_reviewed_by', None)
+        if not u:
+            return ''
+        return f"{u.first_name} {u.last_name}".strip() or u.email
+
+    def get_objection_guide(self, obj) -> list:
+        from .services_assessment_sales import get_objection_guide
+        return get_objection_guide(obj)
+
+    def get_sales_outcome_recorded_by_name(self, obj) -> str:
+        u = getattr(obj, 'sales_outcome_recorded_by', None)
+        if not u:
+            return ''
+        return f"{u.first_name} {u.last_name}".strip() or u.email
+
+    def get_commitment_status(self, obj) -> str:
+        from .services_assessment_commitment import get_effective_commitment_status
+        db_alias = getattr(getattr(obj, '_state', None), 'db', None) or 'default'
+        return get_effective_commitment_status(obj, db_alias=db_alias)
+
+    def get_commitment_reviewed_by_name(self, obj) -> str:
+        u = getattr(obj, 'commitment_reviewed_by', None)
+        if not u:
+            return ''
+        return f"{u.first_name} {u.last_name}".strip() or u.email
+
+    def get_package_selected_by_name(self, obj) -> str:
+        u = getattr(obj, 'package_selected_by', None)
+        if not u:
+            return ''
+        return f"{u.first_name} {u.last_name}".strip() or u.email
+
+    def get_medical_clearance_document_url(self, obj) -> str | None:
+        doc = getattr(obj, 'medical_clearance_document', None)
+        if doc:
+            return build_signed_media_url(doc.name)
+        return None
+
+    def get_medical_clearance_updated_by_name(self, obj) -> str:
+        u = getattr(obj, 'medical_clearance_updated_by', None)
+        if not u:
+            return ''
+        return f"{u.first_name} {u.last_name}".strip() or u.email
+
     def get_photo_front_url(self, obj) -> str:
         if obj.photo_front:
             return build_signed_media_url(obj.photo_front.name)
@@ -323,6 +426,7 @@ class MemberAssessmentDetailSerializer(serializers.ModelSerializer):
 
 class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
     user_profile_id = serializers.UUIDField(required=False, allow_null=True)
+    lead_id = serializers.UUIDField(required=False, allow_null=True)
     branch_id = serializers.UUIDField(required=False, allow_null=True)
     previous_assessment_id = serializers.UUIDField(required=False, allow_null=True)
     package_id = serializers.UUIDField(required=False, allow_null=True)
@@ -332,6 +436,16 @@ class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
             data = data.copy()
         elif isinstance(data, dict):
             data = dict(data)
+
+        # Parse JSON-encoded health_screening only for plain dicts (QueryDict is parsed natively by DRF JSONField)
+        if not hasattr(data, 'getlist'):
+            hs = data.get('health_screening')
+            if isinstance(hs, str) and hs.strip():
+                import json
+                try:
+                    data['health_screening'] = json.loads(hs)
+                except (ValueError, TypeError):
+                    pass
 
         # Normalize biological sex choices ('M', 'm', 'male' -> 'MALE')
         sex = data.get('member_sex')
@@ -373,6 +487,7 @@ class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
         model = MemberAssessment
         fields = [
             'user_profile_id',
+            'lead_id',
             'branch_id',
             'previous_assessment_id',
             'package_id',
@@ -390,6 +505,10 @@ class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
             'preferred_training_style',
             'target_goal',
             'stated_goal_outcome',
+            'target_metric',
+            'baseline_value',
+            'target_value',
+            'target_unit',
             'target_timeline_months',
             'target_timeline_weeks',
             'weekly_frequency_days',
@@ -399,6 +518,7 @@ class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
             'health_screening',
             'screening_outcome',
             'screening_coach_notes',
+            'medical_clearance_reason',
             'measured_height_cm',
             'measured_weight_kg',
             'waist_circumference_cm',
@@ -415,7 +535,85 @@ class MemberAssessmentWriteSerializer(serializers.ModelSerializer):
             'coach_areas_to_develop',
             'workout_prescription',
             'diet_prescription',
+            'dietary_preference',
+            'allergies_status',
+            'food_allergies',
+            'foods_to_avoid',
+            'meal_timing_notes',
+            'nutrition_followup_opt_in',
+            'motivation_why',
+            'past_attempts_summary',
+            'readiness_stage',
+            'goal_discovery_answers',
+            'primary_objection',
+            'objection_notes',
         ]
+
+
+class AssessmentSalesOutcomeSerializer(serializers.Serializer):
+    sales_outcome = serializers.ChoiceField(
+        choices=[c[0] for c in MemberAssessment.SALES_OUTCOME_CHOICES]
+    )
+    primary_objection = serializers.ChoiceField(
+        choices=[c[0] for c in MemberAssessment.OBJECTION_CHOICES],
+        required=False,
+        default='NONE',
+    )
+    objection_notes = serializers.CharField(required=False, allow_blank=True, default='')
+    sales_outcome_notes = serializers.CharField(required=False, allow_blank=True, default='')
+    followup_date = serializers.DateField(required=False, allow_null=True, default=None)
+
+
+class NutritionPlanReviewSerializer(serializers.Serializer):
+    decision = serializers.ChoiceField(choices=['APPROVED', 'NEEDS_CHANGES'])
+    review_notes = serializers.CharField(required=False, allow_blank=True, default='')
+
+
+class NutritionOnboardingLifecycleSerializer(serializers.Serializer):
+    target_status = serializers.ChoiceField(
+        choices=['OFFERED', 'ACCEPTED', 'ACTIVE', 'COMPLETED', 'DECLINED', 'CANCELLED'],
+        required=False,
+        allow_null=True,
+    )
+    checkin_note = serializers.CharField(required=False, allow_blank=True, default='')
+    checkin_day = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=15)
+    followup_opt_in = serializers.BooleanField(required=False, allow_null=True, default=None)
+    consultation_booked = serializers.BooleanField(required=False, allow_null=True, default=None)
+    paid_membership_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+
+
+class TimelineEstimatePreviewSerializer(serializers.Serializer):
+    """Validates non-mutating timeline estimate preview requests from Step 5 (Goals)."""
+    target_goal = serializers.CharField(max_length=40, required=False, default='POSTURE_ALIGNMENT')
+    current_weight_kg = serializers.FloatField(required=False, allow_null=True, min_value=20, max_value=350)
+    target_weight_kg = serializers.FloatField(required=False, allow_null=True, min_value=20, max_value=350)
+    current_height_cm = serializers.FloatField(required=False, allow_null=True, min_value=80, max_value=260)
+    current_waist_cm = serializers.FloatField(required=False, allow_null=True, min_value=30, max_value=250)
+    activity_level = serializers.CharField(max_length=30, required=False, allow_blank=True, default='MODERATELY_ACTIVE')
+    age_years = serializers.IntegerField(required=False, allow_null=True, min_value=5, max_value=120)
+    member_sex = serializers.CharField(max_length=20, required=False, allow_blank=True, default='')
+    tdee_kcal = serializers.IntegerField(required=False, allow_null=True, min_value=500, max_value=10000)
+    daily_calorie_target = serializers.IntegerField(required=False, allow_null=True, min_value=500, max_value=10000)
+    screening_outcome = serializers.CharField(max_length=35, required=False, allow_blank=True, default='')
+    health_screening = serializers.JSONField(required=False, default=dict)
+    target_metric = serializers.CharField(max_length=40, required=False, allow_blank=True, default='')
+    baseline_value = serializers.FloatField(required=False, allow_null=True)
+    target_value = serializers.FloatField(required=False, allow_null=True)
+    target_unit = serializers.CharField(max_length=20, required=False, allow_blank=True, default='')
+    weekly_frequency_days = serializers.IntegerField(required=False, default=3, min_value=1, max_value=7)
+    committed_weeks = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=260)
+
+
+class AssessmentLeadIntakeSerializer(serializers.Serializer):
+    """Validates walk-in / non-member details to register a CRM Lead from assessment intake."""
+    full_name = serializers.CharField(max_length=150)
+    phone = serializers.CharField(max_length=32)
+    email = serializers.EmailField(required=False, allow_blank=True, default='')
+    gender = serializers.CharField(max_length=30, required=False, allow_blank=True, default='')
+    date_of_birth = serializers.DateField(required=False, allow_null=True, default=None)
+    branch_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    fitness_goal = serializers.CharField(max_length=100, required=False, allow_blank=True, default='')
+    notes = serializers.CharField(max_length=1000, required=False, allow_blank=True, default='')
 
 
 class AssessmentApprovalSerializer(serializers.Serializer):
@@ -435,3 +633,210 @@ class AssessmentApprovalSerializer(serializers.Serializer):
     diet_prescription = serializers.CharField(required=False, allow_blank=True, default='')
     reassessment_interval_weeks = serializers.IntegerField(required=False, default=6)
     send_whatsapp = serializers.BooleanField(required=False, default=False)
+
+
+class MemberAssessmentPortalReportSerializer(serializers.ModelSerializer):
+    """
+    Member-safe assessment report for the Member Portal (Phase 4A).
+    Exposes approved results, goal roadmap, transformation preview, approved 15-day
+    nutrition plan, daily targets, personal commitments, and upcoming reassessment date.
+    Explicitly excludes internal staff/CRM/objection/budget/review-note fields.
+    """
+    assessment_type_display = serializers.CharField(source='get_assessment_type_display', read_only=True)
+    target_goal_display = serializers.CharField(source='get_target_goal_display', read_only=True)
+    branch_name = serializers.SerializerMethodField()
+    conducted_by_name = serializers.SerializerMethodField()
+    vitals = serializers.SerializerMethodField()
+    capability_matrix = serializers.SerializerMethodField()
+    timeline_estimate = serializers.SerializerMethodField()
+    transformation = serializers.SerializerMethodField()
+    fifteen_day_nutrition_plan = serializers.SerializerMethodField()
+    goal_discovery_answers = serializers.SerializerMethodField()
+    recommended_package = serializers.SerializerMethodField()
+    commitment_status = serializers.SerializerMethodField()
+    commitment_summary = serializers.SerializerMethodField()
+
+    class Meta:
+        model = MemberAssessment
+        fields = [
+            'id',
+            'status',
+            'assessment_type',
+            'assessment_type_display',
+            'member_name',
+            'branch_name',
+            'conducted_by_name',
+            'reviewed_at',
+            'created_at',
+            # Fitness assessment results
+            'vitals',
+            'posture_score',
+            'capability_matrix',
+            # Personalized goal roadmap
+            'target_goal',
+            'target_goal_display',
+            'stated_goal_outcome',
+            'weekly_frequency_days',
+            'target_timeline_weeks',
+            'timeline_estimate',
+            # Transformation preview
+            'consent_image_generation',
+            'transformation_status',
+            'transformation',
+            # Daily nutrition targets & approved 15-day plan
+            'dietary_preference',
+            'daily_calorie_target',
+            'nutrition_macros',
+            'nutrition_plan_status',
+            'fifteen_day_nutrition_plan',
+            # Personal fitness commitments
+            'motivation_why',
+            'perceived_barrier',
+            'past_attempts_summary',
+            'goal_discovery_answers',
+            'agreed_first_milestone',
+            'goal_review_date',
+            'recommended_package',
+            # Upcoming reassessment date
+            'reassessment_interval_weeks',
+            'reassessment_due_date',
+            # Phase 4 Enhancement: Approved commitment summary
+            'commitment_status',
+            'commitment_summary',
+        ]
+
+    def get_branch_name(self, obj) -> str:
+        return obj.branch.name if obj.branch_id and obj.branch else ''
+
+    def get_conducted_by_name(self, obj) -> str:
+        u = getattr(obj, 'conducted_by_trainer', None)
+        if not u:
+            return ''
+        return f"{u.first_name or ''} {u.last_name or ''}".strip() or u.email
+
+    def get_vitals(self, obj) -> dict:
+        bmi_val = None
+        if getattr(obj, 'calculated_bmi', None) is not None:
+            bmi_val = float(obj.calculated_bmi)
+        elif getattr(obj, 'measured_height_cm', None) and getattr(obj, 'measured_weight_kg', None):
+            h_m = float(obj.measured_height_cm) / 100.0
+            if h_m > 0:
+                bmi_val = round(float(obj.measured_weight_kg) / (h_m ** 2), 1)
+        return {
+            'height_cm': float(obj.measured_height_cm) if obj.measured_height_cm is not None else None,
+            'weight_kg': float(obj.measured_weight_kg) if obj.measured_weight_kg is not None else None,
+            'waist_cm': float(obj.waist_circumference_cm) if obj.waist_circumference_cm is not None else None,
+            'bmi': bmi_val,
+            'resting_hr_bpm': obj.resting_heart_rate_bpm,
+            'resting_bp': obj.resting_blood_pressure or '',
+        }
+
+    def get_capability_matrix(self, obj) -> dict:
+        return obj.capability_matrix or {}
+
+    def get_timeline_estimate(self, obj):
+        if obj.timeline_snapshot:
+            return obj.timeline_snapshot
+        try:
+            from .services_assessment_timeline import timeline_for_assessment
+            return timeline_for_assessment(obj, getattr(obj, 'previous_assessment', None))
+        except Exception:
+            return None
+
+    def get_transformation(self, obj):
+        if not obj.consent_image_generation:
+            return None
+        from .services_transformation import is_transformation_stale
+
+        payload = dict(obj.transformation_payload or {})
+        is_gen = bool(payload.get('is_generative', False))
+        allowed_statuses = ('APPROVED',) if is_gen else ('APPROVED', 'COMPLETED')
+        if obj.transformation_status not in allowed_statuses or is_transformation_stale(obj):
+            return None
+
+        milestones = payload.get('milestones')
+        sanitized_milestones = {}
+        if isinstance(milestones, dict):
+            for key, val in milestones.items():
+                if not isinstance(val, dict) or not val.get('url'):
+                    continue
+                raw = str(val['url'])
+                rel = raw[len('/media/'):] if raw.startswith('/media/') else (raw[len('media/'):] if raw.startswith('media/') else raw)
+                rel = rel.split('?')[0]
+                sanitized_milestones[key] = {
+                    'id': val.get('id'),
+                    'order': val.get('order'),
+                    'offset_days': val.get('offset_days'),
+                    'label': val.get('label'),
+                    'title': val.get('title'),
+                    'visual_stage': val.get('visual_stage'),
+                    'badge_label': val.get('badge_label') or (
+                        'AI-generated illustration · Reviewed' if is_gen else 'Quick Preview · Silhouette Morph'
+                    ),
+                    'is_prediction': False,
+                    'url': build_signed_media_url(rel),
+                }
+        return {
+            'status': obj.transformation_status,
+            'is_generative': is_gen,
+            'generated_at': obj.transformation_generated_at.isoformat() if obj.transformation_generated_at else None,
+            'disclaimer': payload.get('disclosure') or payload.get('disclaimer') or (
+                'AI-generated visualization for illustrative purposes only. Actual fitness results and appearance may vary.'
+            ),
+            'milestones': sanitized_milestones,
+        }
+
+    def get_fifteen_day_nutrition_plan(self, obj):
+        if obj.nutrition_plan_status != 'APPROVED':
+            return None
+        return obj.fifteen_day_nutrition_plan or None
+
+    def get_goal_discovery_answers(self, obj) -> dict:
+        answers = dict(obj.goal_discovery_answers or {})
+        answers.pop('budget_comfort', None)
+        return answers
+
+    def get_recommended_package(self, obj):
+        pkg = getattr(obj, 'recommended_package', None)
+        if not pkg:
+            return None
+        return {
+            'id': str(pkg.id),
+            'name': pkg.name,
+            'reason': obj.recommendation_reason or '',
+        }
+
+    def get_commitment_status(self, obj) -> str:
+        from .services_assessment_commitment import get_effective_commitment_status
+        db_alias = getattr(getattr(obj, '_state', None), 'db', None) or 'default'
+        return get_effective_commitment_status(obj, db_alias=db_alias)
+
+    def get_commitment_summary(self, obj):
+        if self.get_commitment_status(obj) != 'APPROVED':
+            return None
+        return obj.commitment_summary or None
+
+
+class CommitmentReviewSerializer(serializers.Serializer):
+    decision = serializers.ChoiceField(choices=['APPROVED', 'DRAFT'])
+    personalized_headline = serializers.CharField(required=False, allow_blank=True, max_length=240)
+    personal_why_message = serializers.CharField(required=False, allow_blank=True, max_length=800)
+    transformation_vision_message = serializers.CharField(required=False, allow_blank=True, max_length=800)
+
+
+class CommitmentPresentationEventSerializer(serializers.Serializer):
+    event_type = serializers.ChoiceField(
+        choices=[
+            'COMMITMENT_PRESENTED',
+            'MEMBERSHIP_EXPLORED',
+            'CONSULTATION_REQUESTED',
+            'START_DATE_DISCUSSED',
+        ]
+    )
+    note = serializers.CharField(required=False, allow_blank=True, default='', max_length=500)
+
+
+class AssessmentSelectPackageSerializer(serializers.Serializer):
+    mode = serializers.ChoiceField(choices=['AUTO', 'MANUAL', 'NONE'])
+    package_id = serializers.UUIDField(required=False, allow_null=True)
+    selection_reason = serializers.CharField(required=False, allow_blank=True, default='', max_length=500)

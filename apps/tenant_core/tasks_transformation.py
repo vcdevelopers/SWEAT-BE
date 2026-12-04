@@ -23,6 +23,17 @@ from config.routers import TenantRoutingError, get_tenant_db_alias
 logger = logging.getLogger(__name__)
 
 
+def resolve_aggregate_transformation_status(result: dict, is_generative: bool) -> str:
+    accepted = int(result.get('accepted_count', 0) or 0)
+    expected = int(result.get('expected_milestones', 3) or 3)
+    has_rejected = bool(result.get('rejected'))
+    if accepted == 0:
+        return 'FAILED'
+    if accepted < expected or has_rejected:
+        return 'PARTIAL'
+    return 'REVIEW_REQUIRED' if is_generative else 'COMPLETED'
+
+
 @shared_task(
     bind=True,
     name='apps.tenant_core.tasks_transformation.run_assessment_transformation',
@@ -35,6 +46,9 @@ def run_assessment_transformation(
     tenant_id: str = None,
     assessment_id: str = None,
     renderer_name: str = None,
+    milestone_id: str = None,
+    milestone_ids: list = None,
+    generation_request_id: str = None,
     **kwargs,
 ) -> dict:
     """
@@ -62,12 +76,31 @@ def run_assessment_transformation(
                 logger.error("Transformation task: assessment %s not found", assessment_id)
                 return {'status': 'FAILED', 'error': 'assessment not found'}
 
-            assessment.transformation_status = 'PROCESSING'
+            assessment.transformation_status = 'GENERATING'
             assessment.save(using=alias, update_fields=['transformation_status', 'updated_at'])
 
             renderer = get_renderer(renderer_name)
+
+            def _on_progress(progress_map: dict):
+                try:
+                    cur = dict(assessment.transformation_payload or {})
+                    cur['milestone_progress'] = progress_map
+                    MemberAssessment.objects.using(alias).filter(pk=assessment.pk).update(
+                        transformation_payload=cur,
+                    )
+                except Exception:
+                    pass
+
             try:
-                result = TransformationPipeline.build(assessment, renderer=renderer, db_alias=alias)
+                result = TransformationPipeline.build(
+                    assessment,
+                    renderer=renderer,
+                    db_alias=alias,
+                    milestone_id=milestone_id,
+                    milestone_ids=milestone_ids,
+                    generation_request_id=generation_request_id,
+                    progress_callback=_on_progress,
+                )
             except TransformationNotPermitted as exc:
                 assessment.transformation_status = 'REFUSED_NO_CONSENT'
                 assessment.transformation_payload = {'error': str(exc)}
@@ -87,16 +120,27 @@ def run_assessment_transformation(
                 assessment.save(using=alias, update_fields=[
                     'transformation_status', 'transformation_payload', 'updated_at'])
                 return {'status': 'FAILED', 'error': str(exc)}
+
+            # Stale-job & withdrawn-consent guard before committing results
+            assessment.refresh_from_db(using=alias)
+            if not getattr(assessment, 'consent_image_generation', False):
+                assessment.transformation_status = 'REFUSED_NO_CONSENT'
+                assessment.transformation_payload = {'error': 'Member consent was withdrawn.'}
+                assessment.save(using=alias, update_fields=['transformation_status', 'transformation_payload', 'updated_at'])
+                return {'status': 'REFUSED_NO_CONSENT', 'error': 'consent withdrawn'}
+
+            active_req_id = (assessment.transformation_payload or {}).get('generation_request_id')
+            if generation_request_id and active_req_id and active_req_id != generation_request_id:
+                logger.info("Discarding stale transformation job %s (superseded by %s)", generation_request_id, active_req_id)
+                return {'status': 'STALE_JOB_DISCARDED'}
+
             accepted = result.get('accepted_count', 0)
-            if accepted == 0:
-                assessment.transformation_status = 'FAILED'
-            elif result.get('rejected'):
-                assessment.transformation_status = 'PARTIAL'
-            else:
-                assessment.transformation_status = 'COMPLETED'
+            assessment.transformation_status = resolve_aggregate_transformation_status(result, renderer.is_generative)
 
             assessment.transformation_payload = result
             assessment.transformation_generated_at = timezone.now()
+            assessment.transformation_reviewed_by = None
+            assessment.transformation_reviewed_at = None
             assessment.save(using=alias)
 
             return {'status': assessment.transformation_status, 'accepted': accepted}

@@ -58,6 +58,14 @@ class Migration(migrations.Migration):
                           'under the Universal Package Expiry policy (reactivation uses reactivation_fee instead).',
             ),
         ),
+        migrations.AlterField(
+            model_name='membershippolicyconfig',
+            name='extension_max_days',
+            field=models.IntegerField(
+                default=90,
+                help_text='Maximum allowed validity extension days in a single pre-expiry extension',
+            ),
+        ),
         migrations.AddField(
             model_name='membershippolicyconfig',
             name='charges_tax_inclusive',

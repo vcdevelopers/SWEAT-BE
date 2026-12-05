@@ -40,6 +40,7 @@ class Order(models.Model):
         ('NEW_MEMBERSHIP', 'New Membership'),
         ('RENEWAL', 'Membership Renewal'),
         ('EXTENSION', 'Membership Extension'),
+        ('REACTIVATION', 'Post-expiry Reactivation'),
         ('UPGRADE', 'Membership Upgrade'),
         ('DOWNGRADE', 'Membership Downgrade'),
         ('REJOIN', 'Rejoin Membership'),

@@ -4846,6 +4846,19 @@ class MobileCheckoutVerifyView(APIView):
                             db_alias=alias,
                         )
 
+                elif action_type == 'MEMBERSHIP_REACTIVATION' or order.order_type == 'REACTIVATION':
+                    m_id = meta.get('membership_id')
+                    m_to_react = Membership.objects.using(alias).filter(id=m_id).first() if m_id else None
+                    if not m_to_react:
+                        m_to_react = Membership.objects.using(alias).filter(user_profile=profile).order_by('-created_at').first()
+                    if m_to_react:
+                        membership, _ = MembershipLifecycleService.reactivate_membership(
+                            membership=m_to_react,
+                            reason_text=f"Self-service post-expiry reactivation (Order {order.order_number})",
+                            approved_by_user=user,
+                            db_alias=alias,
+                        )
+
                 elif action_type == 'FREEZE':
                     freeze_from_str = meta.get('freeze_from')
                     freeze_until_str = meta.get('freeze_until')
@@ -6495,6 +6508,29 @@ class MobileMembershipActionsView(APIView):
         }
 
         upgrade_options = []  # upgrade hidden from the app (permanent, by design)
+
+        # Post-expiry reactivation eligibility (Universal Package Expiry policy). Quoted against
+        # the member's current/most-recent package; the app shows the reactivate button only when
+        # can_reactivate is True (expired, has remaining sessions, within the 1-year window).
+        try:
+            react_calc = MembershipLifecycleService.calculate_reactivation(active_m, db_alias=alias)
+        except Exception as _re:
+            logger.warning("reactivation quote failed: %s", _re)
+            react_calc = {'can_reactivate': False}
+        reactivation_options = {
+            'enabled': bool(react_calc.get('can_reactivate')),
+            'can_reactivate': bool(react_calc.get('can_reactivate')),
+            'fee': float(react_calc.get('fee')) if react_calc.get('fee') is not None else float(pol_cfg.reactivation_fee or 999),
+            'tax_inclusive': bool(getattr(pol_cfg, 'charges_tax_inclusive', True)),
+            'tax_pct': tax_pct,
+            'period_days': react_calc.get('period_days', int(pol_cfg.reactivation_period_days or 90)),
+            'window_days': react_calc.get('window_days', int(pol_cfg.reactivation_window_days or 365)),
+            'window_end_date': react_calc.get('window_end_date'),
+            'new_end_date': react_calc.get('new_end_date'),
+            'reactivation_count': react_calc.get('reactivation_count', 0),
+            'reason': react_calc.get('error'),
+            'policy_note': f'Reactivate your expired package for ₹{float(pol_cfg.reactivation_fee or 999):.0f} (inclusive of taxes) to get {int(pol_cfg.reactivation_period_days or 90)} more days and use your remaining sessions.',
+        }
         return Response({
             'has_membership': True,
             'active_membership': active_membership_data,
@@ -6502,6 +6538,7 @@ class MobileMembershipActionsView(APIView):
             'programs': programs,
             'renew_options': renew_options,
             'upgrade_options': upgrade_options,
+            'reactivation_options': reactivation_options,
             'extend_options': {
                 'enabled': ext_cfg.get('enabled', True),
                 'available_options': ext_options_list,
@@ -7385,6 +7422,149 @@ class MobileMembershipExtendView(APIView):
             'days': days,
             'current_end_date': str(active_m.end_date) if active_m.end_date else None,
             'detail': f"Extension order for {days} days created. Complete payment to extend your validity.",
+            'requires_payment': True,
+        }, status=status.HTTP_201_CREATED)
+
+
+class MobileMembershipReactivationView(APIView):
+    """
+    POST /api/v1/mobile/memberships/reactivate/
+
+    Universal Package Expiry policy — post-expiry reactivation.
+    A flat tax-inclusive fee (default ₹999) reactivates an EXPIRED package that still has
+    remaining sessions/services for one reactivation period (default 90 days), repeatable
+    per period, but only within the reactivation window (default 1 year from the ORIGINAL
+    expiry). Creates a Razorpay order; the package is reactivated on verified payment via
+    MobileCheckoutVerifyView (action_type MEMBERSHIP_REACTIVATION).
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        user = request.user
+        alias, _ = _resolve_mobile_tenant_and_db(request)
+        if not alias:
+            alias = getattr(user._state, 'db', None) or get_tenant_db_alias() or 'default'
+        profile = _get_or_create_user_profile(user, alias)
+
+        from decimal import Decimal
+        from .models_memberships import Membership
+        from .models_govern import OrganizationSettings
+        from .models_commerce import Order, OrderItem
+        from .services_razorpay import RazorpayService
+        from .services_memberships import MembershipLifecycleService
+
+        target_membership_id = request.data.get('membership_id')
+        if target_membership_id:
+            membership = (
+                Membership.objects.using(alias)
+                .filter(id=target_membership_id, user_profile=profile)
+                .select_related('home_branch')
+                .first()
+            )
+        else:
+            membership = (
+                Membership.objects.using(alias)
+                .filter(user_profile=profile)
+                .select_related('home_branch')
+                .order_by('-created_at')
+                .first()
+            )
+        if not membership:
+            return Response({'detail': 'No membership found to reactivate.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        calc = MembershipLifecycleService.calculate_reactivation(membership, db_alias=alias)
+        if not calc.get('can_reactivate'):
+            return Response({
+                'detail': calc.get('error') or 'This package cannot be reactivated.',
+                'code': 'REACTIVATION_NOT_PERMITTED',
+                'reactivation': calc,
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        pol_cfg = MembershipLifecycleService.get_policy_config(membership.organization, db_alias=alias)
+        os_obj = OrganizationSettings.objects.using(alias).first()
+        tax_pct = Decimal(str(getattr(os_obj, 'tax_rate_pct', 18.0) or '18.0'))
+        inclusive = bool(getattr(pol_cfg, 'charges_tax_inclusive', True))
+
+        fee = Decimal(calc['fee'])
+        period = int(calc['period_days'])
+        base_fee, tax_amount, total_fee = MembershipLifecycleService.split_charge_tax(fee, tax_pct, inclusive)
+
+        if total_fee <= Decimal('0.00'):
+            return Response({'detail': 'Reactivation is not available on the app. Please contact studio administration.',
+                             'code': 'REACTIVATION_NOT_PERMITTED'}, status=status.HTTP_403_FORBIDDEN)
+
+        branch = membership.home_branch
+        metadata_dict = {
+            'action_type': 'MEMBERSHIP_REACTIVATION',
+            'membership_id': str(membership.id),
+            'period_days': period,
+            'reason': (request.data.get('reason') or 'Self-service post-expiry reactivation').strip(),
+        }
+
+        with transaction.atomic(using=alias):
+            order_num = f"REACT-{uuid.uuid4().hex[:8].upper()}"
+            order = Order.objects.using(alias).create(
+                branch=branch,
+                user_profile=profile,
+                order_number=order_num,
+                order_type='REACTIVATION',
+                source='MOBILE_APP',
+                status='PENDING_PAYMENT',
+                subtotal=base_fee,
+                discount_amount=Decimal('0.00'),
+                tax_amount=tax_amount,
+                total_amount=total_fee,
+                currency='INR',
+                notes=json.dumps(metadata_dict),
+            )
+            OrderItem.objects.using(alias).create(
+                order=order,
+                item_type='PACKAGE',
+                item_name_snapshot=f"Package Reactivation: {period} Days",
+                quantity=Decimal('1.00'),
+                unit_price_snapshot=base_fee,
+                tax_percent_snapshot=tax_pct,
+                tax_amount=tax_amount,
+                total_amount=total_fee,
+            )
+
+        amount_paise = RazorpayService.convert_inr_to_paise(total_fee)
+        key_id = 'rzp_test_placeholder'
+        rzp_order_id = f"order_test_{order.order_number}"
+        if RazorpayService.is_configured(db_alias=alias) and amount_paise > 0:
+            key_id, _ = RazorpayService.get_credentials(db_alias=alias)
+            try:
+                rzp_order = RazorpayService.create_order(
+                    amount_paise=amount_paise,
+                    receipt=order.order_number,
+                    currency=order.currency,
+                    notes={
+                        'internal_order_id': str(order.id),
+                        'user_id': str(user.id),
+                        'order_number': order.order_number,
+                        'order_type': 'REACTIVATION',
+                    },
+                    db_alias=alias,
+                )
+                rzp_order_id = rzp_order['id']
+            except Exception as e:
+                logger.error("Razorpay order creation failed for reactivation: %s", e)
+                rzp_order_id = f"order_test_{order.order_number}"
+
+        return Response({
+            'order_id': str(order.id),
+            'order_number': order.order_number,
+            'razorpay_order_id': rzp_order_id,
+            'status': order.status,
+            'amount': float(total_fee),
+            'amount_paise': amount_paise,
+            'currency': order.currency,
+            'razorpay_key_id': key_id,
+            'period_days': period,
+            'new_end_date': calc.get('new_end_date'),
+            'reactivation_count': calc.get('reactivation_count'),
+            'window_end_date': calc.get('window_end_date'),
+            'detail': f"Reactivation order for {period} days created. Complete payment to reactivate your package.",
             'requires_payment': True,
         }, status=status.HTTP_201_CREATED)
 

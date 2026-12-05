@@ -433,6 +433,7 @@ class MembershipChangePolicyRule(models.Model):
         ('DOWNGRADE', 'Package Downgrade'),
         ('CANCELLATION', 'Membership Cancellation'),
         ('EXTENSION', 'Validity Extension'),
+        ('REACTIVATION', 'Post-expiry Reactivation'),
         ('RENEWAL', 'Membership Renewal'),
         ('FREEZE', 'Membership Freeze'),
         ('REJOIN', 'Member Rejoin'),
@@ -618,8 +619,16 @@ class MembershipExtension(models.Model):
     """
     Append-only audit record and financial ledger entry for package validity extensions.
     """
+    KIND_CHOICES = [
+        ('EXTENSION', 'Per-day Validity Extension'),
+        ('REACTIVATION', 'Post-expiry Reactivation'),
+    ]
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     membership = models.ForeignKey(Membership, on_delete=models.PROTECT, related_name='extensions')
+    kind = models.CharField(
+        max_length=20, choices=KIND_CHOICES, default='EXTENSION', db_index=True,
+        help_text="EXTENSION = ₹/day validity extension; REACTIVATION = flat-fee post-expiry reactivation"
+    )
     days = models.IntegerField()
     fee_per_day = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
     activation_fee = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))

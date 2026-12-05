@@ -1348,11 +1348,13 @@ class MembershipLifecycleService:
 
         today = timezone.now().date()
         is_expired = (membership.status == 'EXPIRED' or membership.end_date < today)
-        # Expired packages can only be extended WITHIN 30 days of expiry. Beyond that the extend
-        # option is withdrawn and the member must renew instead. (Staff override bypasses the window.)
-        EXTENSION_POST_EXPIRY_WINDOW_DAYS = 30
-        if (is_expired and not is_staff_override and membership.end_date
-                and (today - membership.end_date).days > EXTENSION_POST_EXPIRY_WINDOW_DAYS):
+        # Universal Package Expiry policy: expired packages may be extended/reactivated only WITHIN
+        # the reactivation window (default 1 year), measured from the ORIGINAL expiry date — never
+        # from a later extension. Beyond that the package is permanently expired. (Staff override bypasses.)
+        anchor = membership.original_end_date or membership.end_date
+        window_days = int(getattr(config, 'reactivation_window_days', 365) or 365)
+        if (is_expired and not is_staff_override and anchor
+                and (today - anchor).days > window_days):
             return {
                 'membership_id': str(membership.id),
                 'membership_number': membership.membership_number,
@@ -1363,8 +1365,9 @@ class MembershipLifecycleService:
                 'days': days,
                 'can_extend': False,
                 'error': (
-                    f"This package expired more than {EXTENSION_POST_EXPIRY_WINDOW_DAYS} days ago. "
-                    f"Extension is no longer available — please renew the membership."
+                    f"This package is beyond its {window_days}-day reactivation window "
+                    f"(from original expiry {anchor.isoformat()}) and is permanently expired. "
+                    f"Please purchase a new package."
                 ),
             }
         fee_per_day = config.extension_per_day_fee
@@ -1524,6 +1527,179 @@ class MembershipLifecycleService:
             )
         except Exception as log_err:
             logger.warning(f"Failed to record membership extension audit: {log_err}")
+
+        return membership, extension
+
+    @classmethod
+    def calculate_reactivation(
+        cls,
+        membership: Membership,
+        db_alias: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Quote/validate a post-expiry REACTIVATION (Universal Package Expiry policy):
+        a flat tax-inclusive fee reactivates an EXPIRED package (with remaining entitlement)
+        for one reactivation period (default 90 days), repeatable for each subsequent period,
+        only within the reactivation window (default 1 year) measured from the ORIGINAL expiry.
+        Separate mechanism from the per-day ₹/day extension.
+        """
+        alias = db_alias or get_current_tenant_db_alias() or 'default'
+        config = cls.get_policy_config(membership.organization, db_alias=alias)
+        today = timezone.now().date()
+        is_expired = (membership.status == 'EXPIRED' or (membership.end_date and membership.end_date < today))
+        fee = Decimal(str(config.reactivation_fee or '0.00'))
+        period = int(config.reactivation_period_days or 90)
+        window_days = int(getattr(config, 'reactivation_window_days', 365) or 365)
+        anchor = membership.original_end_date or membership.end_date
+        reactivation_count = MembershipExtension.objects.using(alias).filter(
+            membership=membership, kind='REACTIVATION'
+        ).count()
+        window_end = (anchor + timedelta(days=window_days)) if anchor else None
+        base = {
+            'membership_id': str(membership.id),
+            'membership_number': membership.membership_number,
+            'status': membership.status,
+            'is_expired': is_expired,
+            'current_end_date': membership.end_date.isoformat() if membership.end_date else None,
+            'original_end_date': anchor.isoformat() if anchor else None,
+            'window_end_date': window_end.isoformat() if window_end else None,
+            'fee': str(fee),
+            'period_days': period,
+            'window_days': window_days,
+            'reactivation_count': reactivation_count,
+            'new_end_date': None,
+        }
+
+        if not is_expired:
+            return {**base, 'can_reactivate': False,
+                    'error': 'Package is still active. Reactivation applies only to expired packages.'}
+
+        has_remaining, remaining_sessions = cls.check_remaining_sessions(membership, db_alias=alias)
+        base['remaining_sessions'] = 'Unlimited' if remaining_sessions == Decimal('999999') else str(remaining_sessions)
+        if config.extension_requires_remaining_sessions and not has_remaining:
+            return {**base, 'can_reactivate': False,
+                    'error': 'No remaining sessions/services to consume. Reactivation is only for packages with unused entitlement.'}
+
+        if anchor and (today - anchor).days > window_days:
+            return {**base, 'can_reactivate': False,
+                    'error': (f"This package is beyond its {window_days}-day reactivation window "
+                              f"(ended {window_end.isoformat() if window_end else 'n/a'}) and is permanently expired. "
+                              f"Please purchase a new package.")}
+
+        new_end = today + timedelta(days=period)
+        return {**base, 'can_reactivate': True, 'new_end_date': new_end.isoformat(), 'error': None}
+
+    @classmethod
+    @transaction.atomic
+    def reactivate_membership(
+        cls,
+        membership: Membership,
+        reason_text: Optional[str] = None,
+        approved_by_user: Optional[TenantUser] = None,
+        db_alias: Optional[str] = None,
+    ) -> Tuple[Membership, MembershipExtension]:
+        """
+        Apply a paid post-expiry reactivation: shift end date to today + reactivation period,
+        set status ACTIVE, extend entitlement validity, and record append-only history.
+        """
+        alias = db_alias or get_current_tenant_db_alias() or 'default'
+        calc = cls.calculate_reactivation(membership, db_alias=alias)
+        if not calc.get('can_reactivate'):
+            raise ValidationError(calc.get('error') or "Cannot reactivate membership.")
+
+        old_end = membership.end_date
+        old_status = membership.status
+        period = int(calc['period_days'])
+        fee = Decimal(calc['fee'])
+        new_end = date.fromisoformat(calc['new_end_date'])
+        rem = calc.get('remaining_sessions')
+        rem_sessions = Decimal('999999') if rem == 'Unlimited' else Decimal(str(rem or '0'))
+
+        membership.end_date = new_end
+        membership.status = 'ACTIVE'
+        membership.save(using=alias, update_fields=['end_date', 'status', 'updated_at'])
+
+        end_dt = timezone.make_aware(datetime.combine(new_end, datetime.max.time()))
+        membership.entitlements.using(alias).filter(status__in=['ACTIVE', 'EXPIRED']).update(
+            valid_until=end_dt, status='ACTIVE'
+        )
+
+        extension = MembershipExtension.objects.using(alias).create(
+            membership=membership,
+            kind='REACTIVATION',
+            days=period,
+            fee_per_day=Decimal('0.00'),
+            activation_fee=Decimal('0.00'),
+            total_fee=fee,
+            was_expired=True,
+            sessions_remaining_at_extension=rem_sessions,
+            previous_end_date=old_end,
+            new_end_date=new_end,
+            reason_text=reason_text or f"Reactivated for {period} days from {old_end} to {new_end}. Fee: ₹{fee}.",
+            created_by_user=approved_by_user,
+        )
+
+        MembershipStatusHistory.objects.using(alias).create(
+            membership=membership,
+            from_status=old_status,
+            to_status='ACTIVE',
+            reason_code='REACTIVATION_APPLIED',
+            reason_text=(
+                f"Reactivated for {period} days (₹{fee}) from {old_end} to {new_end}. "
+                f"{reason_text or ''}".strip()
+            ),
+            changed_by_user=approved_by_user,
+        )
+
+        MembershipPackageHistory.objects.using(alias).create(
+            membership=membership,
+            from_package=membership.package,
+            from_package_version=membership.package_version,
+            to_package=membership.package,
+            to_package_version=membership.package_version,
+            change_type='REACTIVATION',
+            changed_by_user=approved_by_user,
+            reason=f"Package reactivated for {period} days to {new_end}. Fee: ₹{fee}.",
+        )
+
+        try:
+            from .audit_engine import UnifiedAuditEngine
+            member_user = membership.user_profile.user if membership.user_profile else None
+            member_name = f"{member_user.first_name} {member_user.last_name}".strip() if member_user else str(membership.user_profile_id)
+            pkg_name = membership.package.name if membership.package else "Membership"
+            UnifiedAuditEngine.record_activity(
+                action_code='MEMBERSHIP.REACTIVATED',
+                action_category='MEMBERSHIP',
+                action_verb='REACTIVATED',
+                module='MEMBERS',
+                submodule='MEMBERSHIPS',
+                entity_type='Membership',
+                entity_id=str(membership.id),
+                entity_name=f"{pkg_name} ({member_name})",
+                actor_user=approved_by_user,
+                actor_type='STAFF' if approved_by_user else 'SYSTEM',
+                branch=membership.home_branch,
+                organization=membership.organization,
+                before_state={'end_date': str(old_end), 'status': old_status},
+                after_state={'end_date': str(new_end), 'status': membership.status},
+                field_changes=[
+                    {'field_name': 'end_date', 'field_label': 'Expiration Date', 'old_value': str(old_end), 'new_value': str(new_end)},
+                    {'field_name': 'reactivation_days', 'field_label': 'Reactivation Days', 'old_value': 0, 'new_value': period},
+                    {'field_name': 'reactivation_fee', 'field_label': 'Reactivation Fee', 'old_value': 0, 'new_value': float(fee)},
+                ],
+                reason=reason_text or f"Reactivated for {period} days",
+                event_description=f"Membership '{pkg_name}' for member {member_name} reactivated for {period} days to {new_end}. Fee: ₹{fee}.",
+                metadata={
+                    'extension_id': str(extension.id),
+                    'kind': 'REACTIVATION',
+                    'days': period,
+                    'total_fee': float(fee),
+                    'reactivation_count': calc.get('reactivation_count', 0) + 1,
+                },
+                db_alias=alias,
+            )
+        except Exception as log_err:
+            logger.warning(f"Failed to record membership reactivation audit: {log_err}")
 
         return membership, extension
 

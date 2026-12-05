@@ -226,6 +226,7 @@ class CRMLeadService:
         attribution_data: Optional[Dict[str, Any]] = None,
         deduplicate: bool = True,
         block_if_duplicate: bool = False,
+        enforce_assignee_eligibility: bool = True,
         db_alias: Optional[str] = None,
     ) -> Lead:
         alias = db_alias or get_tenant_db_alias() or 'default'
@@ -496,16 +497,20 @@ class CRMLeadService:
             # Evaluate configured assignment policy across 4 business rules:
             # Rule A: User manually selects an assignee
             if assigned_sales_user:
-                if mode_allowed == 'AUTO':
-                    raise ValidationError("Manual representative selection is disallowed by tenant CRM configuration (Auto-assignment only).")
-                is_valid, validation_err = LeadAssignmentEligibilityService.validate_assignee_eligibility(
-                    organization=organization,
-                    user=assigned_sales_user,
-                    branch=branch,
-                    db_alias=alias,
-                )
-                if not is_valid:
-                    raise ValidationError(f"Selected representative is not eligible: {validation_err}")
+                # enforce_assignee_eligibility is set False only for first-contact creator
+                # ownership (a staff member who created the lead always owns it), which must
+                # bypass the role-pool / availability gate and the auto-only policy.
+                if enforce_assignee_eligibility:
+                    if mode_allowed == 'AUTO':
+                        raise ValidationError("Manual representative selection is disallowed by tenant CRM configuration (Auto-assignment only).")
+                    is_valid, validation_err = LeadAssignmentEligibilityService.validate_assignee_eligibility(
+                        organization=organization,
+                        user=assigned_sales_user,
+                        branch=branch,
+                        db_alias=alias,
+                    )
+                    if not is_valid:
+                        raise ValidationError(f"Selected representative is not eligible: {validation_err}")
                 assignment_source = 'MANUAL'
                 assignment_reason = 'Manual selection on lead intake'
 

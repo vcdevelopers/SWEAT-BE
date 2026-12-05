@@ -742,11 +742,22 @@ class LeadViewSet(viewsets.ModelViewSet):
         if assignment_mode not in ('MANUAL', 'AUTO'):
             assignment_mode = None
 
+        is_staff_manual = hasattr(self.request, 'user') and getattr(self.request.user, 'is_authenticated', False) and hasattr(self.request.user, 'organization_id')
+
         assigned_sales_user = serializer.validated_data.get('assigned_sales_user')
+        assign_to_creator = False
         if assigned_sales_user:
             # A manual staff selection always wins over auto / round-robin assignment.
             assignment_mode = 'MANUAL'
-        if assigned_sales_user and assignment_mode != 'AUTO':
+        elif is_staff_manual:
+            # First-contact ownership: a lead a staff member creates (e.g. from the
+            # after-call modal) always belongs to that staff member — never round-robin,
+            # even if 'Auto Assign' was chosen. Meta / webhook / self-signup leads don't
+            # reach perform_create, so they keep their round-robin behaviour.
+            assigned_sales_user = self.request.user
+            assignment_mode = 'MANUAL'
+            assign_to_creator = True
+        if assigned_sales_user and assignment_mode != 'AUTO' and not assign_to_creator:
             from .services_lead_assignment import LeadAssignmentEligibilityService
             is_valid, validation_err = LeadAssignmentEligibilityService.validate_assignee_eligibility(
                 organization=org,
@@ -765,7 +776,6 @@ class LeadViewSet(viewsets.ModelViewSet):
         if assignment_mode:
             extra_fields['assignment_mode'] = assignment_mode
 
-        is_staff_manual = hasattr(self.request, 'user') and getattr(self.request.user, 'is_authenticated', False) and hasattr(self.request.user, 'organization_id')
         try:
             lead = CRMLeadService.create_lead(
                 organization=org,
@@ -780,6 +790,7 @@ class LeadViewSet(viewsets.ModelViewSet):
                 extra_fields=extra_fields,
                 attribution_data=serializer.validated_data.get('attribution'),
                 block_if_duplicate=is_staff_manual,
+                enforce_assignee_eligibility=not assign_to_creator,
                 db_alias=alias,
             )
         except ValidationError as ve:

@@ -849,13 +849,12 @@ def _process_social_login(request, email, first_name, last_name, avatar_url, pro
         has_active_membership = Membership.objects.using(alias).filter(
             user_profile=profile, status='ACTIVE', end_date__gte=timezone.now().date()
         ).exists()
-        has_trial = (
-            Booking.objects.using(alias).filter(user_profile=profile, booking_type='TRIAL').exists()
-            or TrialBooking.objects.using(alias).filter(
-                models.Q(lead__email_normalized__iexact=email) |
-                (models.Q(lead__phone_normalized=user.phone) if user.phone else models.Q(pk=None))
-            ).exists()
-        )
+        # Per-program trials: the member can still book a trial as long as at least one
+        # trial-enabled program hasn't been tried yet (one Pilates + one Bootcamp, etc.).
+        from .services_bookings import trialed_program_ids, trial_enabled_program_ids
+        _trialed_pids = trialed_program_ids(alias, user_profile=profile, email=email, phone=user.phone)
+        _trial_programs = trial_enabled_program_ids(alias, user.organization_id)
+        can_book_any_trial = (not has_active_membership) and bool(_trial_programs - _trialed_pids)
 
         return Response({
             'access': str(tokens.access_token),
@@ -876,7 +875,7 @@ def _process_social_login(request, email, first_name, last_name, avatar_url, pro
             },
             'is_new_user': is_new_user,
             'is_member': has_active_membership,
-            'can_book_trial': not has_active_membership and not has_trial,
+            'can_book_trial': can_book_any_trial,
             'redirect_destination': 'MEMBER_PORTAL' if has_active_membership else 'TRIAL_ONBOARDING',
             'message': f'Logged in successfully via {provider.title()}.',
         }, status=status.HTTP_200_OK if not is_new_user else status.HTTP_201_CREATED)
@@ -1163,14 +1162,12 @@ class MobileMeView(APIView):
                 'home_branch': _fm.home_branch.name if _fm.home_branch else None,
             })
 
-        # Check if 1 free trial session was already redeemed
-        has_trial = (
-            Booking.objects.using(alias).filter(user_profile=profile, booking_type='TRIAL').exists()
-            or TrialBooking.objects.using(alias).filter(
-                models.Q(lead__email_normalized__iexact=user.email) |
-                models.Q(lead__phone_normalized=user.phone)
-            ).exists()
-        )
+        # Per-program trials: "redeemed" only once every trial-enabled program has been tried
+        # (so the app keeps offering a free trial while an un-tried program remains).
+        from .services_bookings import trialed_program_ids, trial_enabled_program_ids
+        _trialed_pids = trialed_program_ids(alias, user_profile=profile, email=user.email, phone=user.phone)
+        _trial_programs = trial_enabled_program_ids(alias, user.organization_id)
+        has_trial = not bool(_trial_programs - _trialed_pids)
 
         if active_memberships_list:
             total_remaining_credits = round(sum(float(m.get('remaining_sessions', 0.0) or 0.0) for m in active_memberships_list), 2)
@@ -2462,23 +2459,7 @@ class MobileClaimFreeTrialView(APIView):
                 'message': 'Free trial booked successfully! See you on the reformer.',
             }, status=status.HTTP_200_OK)
 
-        has_other_trial = (
-            Booking.objects.using(alias).filter(user_profile=profile, booking_type='TRIAL').exclude(occurrence_id=occurrence_id).exists()
-            or TrialBooking.objects.using(alias).filter(
-                models.Q(lead__email_normalized__iexact=user.email) |
-                (models.Q(lead__phone_normalized=user.phone) if user.phone else models.Q(pk=None))
-            ).exclude(class_occurrence_id=occurrence_id).exists()
-        )
-        if has_other_trial:
-            return Response(
-                {
-                    'detail': 'You have already redeemed your 1 free trial session. Please select a session pack to book this class.',
-                    'code': 'TRIAL_ALREADY_USED',
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # 2. Resolve occurrence
+        # 2. Resolve occurrence (needed to scope the trial check to this class's program)
         try:
             occurrence = (
                 ClassOccurrence.objects.using(alias)
@@ -2487,6 +2468,20 @@ class MobileClaimFreeTrialView(APIView):
             )
         except ClassOccurrence.DoesNotExist:
             return Response({'detail': 'Class slot not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        # Per-program 1-free-trial policy: a prior trial only blocks the SAME program,
+        # so a member can take one Pilates trial AND one Bootcamp trial (etc.).
+        from .services_bookings import program_id_for_occurrence, trialed_program_ids
+        _prog_id = program_id_for_occurrence(occurrence)
+        _trialed_pids = trialed_program_ids(alias, user_profile=profile, email=user.email, phone=user.phone)
+        if _prog_id in _trialed_pids:
+            return Response(
+                {
+                    'detail': 'You have already redeemed your free trial for this program. Please select a session pack to book this class.',
+                    'code': 'TRIAL_ALREADY_USED',
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         # Check occurrence lifecycle and start/end time boundaries
         now = timezone.now()

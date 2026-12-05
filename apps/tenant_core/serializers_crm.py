@@ -256,10 +256,13 @@ class LeadSerializer(serializers.ModelSerializer):
 
             alias = instance._state.db or 'default'
             from .services_crm import CRMLeadService
-            has_active_trial = TrialBooking.objects.using(alias).filter(
-                lead=instance,
-                status__in=['BOOKED', 'CONFIRMED', 'SCHEDULED'],
-            ).exclude(confirmation_status__in=['CANCELLED', 'DECLINED']).exists()
+            # Trials are per-program: a lead can still book if at least one trial-enabled
+            # program hasn't been tried yet (one Pilates + one Bootcamp, etc.). Per-program
+            # enforcement happens when booking a specific class (resolve_trial_booking_policy).
+            from .services_bookings import trialed_program_ids, trial_enabled_program_ids
+            _trialed_pids = trialed_program_ids(alias, lead=instance)
+            _trial_programs = trial_enabled_program_ids(alias, instance.organization_id) if instance.organization_id else set()
+            has_untried_program = bool(_trial_programs - _trialed_pids)
 
             branch_for_policy = instance.branch or getattr(instance, 'preferred_branch', None)
             if not branch_for_policy and instance.organization_id:
@@ -268,9 +271,9 @@ class LeadSerializer(serializers.ModelSerializer):
             if is_lost:
                 can_book_trial = False
                 can_book_trial_reason = f"Lead is in '{instance.current_status}' status."
-            elif has_active_trial:
+            elif not has_untried_program:
                 can_book_trial = False
-                can_book_trial_reason = "Lead already has an active trial session booked."
+                can_book_trial_reason = "Lead has already redeemed a free trial for every program."
             elif branch_for_policy:
                 can_book_trial, can_book_trial_reason = CRMLeadService.resolve_trial_booking_policy(
                     lead=instance,

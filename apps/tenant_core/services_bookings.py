@@ -30,6 +30,92 @@ from .services_memberships import MembershipLifecycleService
 from .context import get_current_tenant_db_alias
 
 
+# ---------------------------------------------------------------------------
+# Trial-per-program helpers
+#
+# Policy: a person may redeem one free trial PER PROGRAM (e.g. one Pilates trial
+# AND one Bootcamp trial), not one trial globally. "Program" is ClassTemplate.program.
+# These helpers resolve the program of a class and the set of programs a person has
+# already trialed, so every per-person trial gate can be scoped to a single program.
+# ---------------------------------------------------------------------------
+_TRIAL_DEAD_STATUSES = ['CANCELLED', 'RESCHEDULED', 'DECLINED', 'NO_SHOW']
+
+
+def program_id_for_occurrence(occurrence) -> Optional[Any]:
+    """Program id for a class occurrence, via its template (None if unavailable)."""
+    if occurrence is None:
+        return None
+    ct = getattr(occurrence, 'class_template', None)
+    return getattr(ct, 'program_id', None) if ct is not None else None
+
+
+def trialed_program_ids(alias, *, user_profile=None, lead=None, email=None, phone=None) -> set:
+    """Set of program ids for which this person has already booked/used a trial.
+
+    Looks at member TRIAL Bookings (occurrence -> template -> program) and lead
+    TrialBookings (resolved via the booked occurrence's program, falling back to the
+    lead's interested_program). Cancelled / rescheduled / declined trials do not count.
+    """
+    from .models_crm import TrialBooking
+    progs = set()
+    if user_profile is not None:
+        for pid in (
+            Booking.objects.using(alias)
+            .filter(user_profile=user_profile, booking_type='TRIAL')
+            .exclude(status__in=_TRIAL_DEAD_STATUSES)
+            .values_list('occurrence__class_template__program_id', flat=True)
+        ):
+            if pid:
+                progs.add(pid)
+    tq = None
+    if lead is not None:
+        tq = TrialBooking.objects.using(alias).filter(lead=lead)
+    elif email or phone:
+        cond = models.Q(pk__in=[])
+        if email:
+            cond |= models.Q(lead__email_normalized__iexact=email)
+        if phone:
+            cond |= models.Q(lead__phone_normalized=phone)
+        tq = TrialBooking.objects.using(alias).filter(cond)
+    if tq is not None:
+        from .models_crm import Lead
+        tbs = list(tq.exclude(status__in=_TRIAL_DEAD_STATUSES))
+        occ_ids = [t.class_occurrence_id for t in tbs if getattr(t, 'class_occurrence_id', None)]
+        occ_prog = dict(
+            ClassOccurrence.objects.using(alias)
+            .filter(id__in=occ_ids)
+            .values_list('id', 'class_template__program_id')
+        ) if occ_ids else {}
+        lead_ids = [t.lead_id for t in tbs if getattr(t, 'lead_id', None)]
+        lead_prog = dict(
+            Lead.objects.using(alias).filter(id__in=lead_ids).values_list('id', 'interested_program_id')
+        ) if lead_ids else {}
+        for t in tbs:
+            # Program of a trial = the booked occurrence's program, else the lead's interested program.
+            pid = occ_prog.get(getattr(t, 'class_occurrence_id', None)) or lead_prog.get(getattr(t, 'lead_id', None))
+            if pid:
+                progs.add(pid)
+    return progs
+
+
+def trial_enabled_program_ids(alias, organization) -> set:
+    """Program ids that currently offer trials (template default cap > 0, or an
+    occurrence trial_capacity override > 0). Used so account-level 'can book a trial'
+    flags stay true while the person still has an un-trialed program to try."""
+    from .models_classes import ClassTemplate
+    pids = set(
+        ClassTemplate.objects.using(alias)
+        .filter(organization=organization, default_trial_capacity__gt=0, program__isnull=False)
+        .values_list('program_id', flat=True)
+    )
+    pids |= set(
+        ClassOccurrence.objects.using(alias)
+        .filter(class_template__organization=organization, trial_capacity__gt=0, class_template__program__isnull=False)
+        .values_list('class_template__program_id', flat=True)
+    )
+    return pids
+
+
 # Maps Booking.booking_source values to the canonical source_channel used in
 # the BusinessAuditEvent log.  Any source not listed falls back to 'WEB_ADMIN'.
 _BOOKING_SOURCE_TO_AUDIT_CHANNEL = {
@@ -1379,9 +1465,13 @@ class BookingWaitlistAttendanceService:
                         if not booking_policy.allow_trial:
                             raise ValidationError("Trial bookings are not permitted by organization policy.")
                         if booking_policy.max_trial_bookings:
+                            # Trial cap is per-program: only count prior trials in the same
+                            # program as the class being booked (one Pilates + one Bootcamp, etc.).
+                            _prog_id = program_id_for_occurrence(occurrence)
                             trials_used = Booking.objects.using(alias).filter(
                                 user_profile=user_profile,
-                                booking_type='TRIAL'
+                                booking_type='TRIAL',
+                                occurrence__class_template__program_id=_prog_id,
                             ).count()
                             if trials_used >= booking_policy.max_trial_bookings:
                                 raise ValidationError(f"Maximum trial bookings ({booking_policy.max_trial_bookings}) exceeded.")

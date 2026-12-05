@@ -1769,6 +1769,16 @@ class CRMLeadService:
         alias = db_alias or get_tenant_db_alias() or 'default'
         from .models_bookings import BookingPolicySet
 
+        # Baseline per-program limit: one free trial per program, enforced even when no
+        # BookingPolicySet configures a cap. Only applies when a specific class/program is
+        # being booked (occurrence/class_template given); the program-agnostic card hint
+        # passes neither, so it is governed by policy + the caller's own eligibility logic.
+        if lead:
+            from .services_bookings import program_id_for_occurrence, trialed_program_ids
+            _base_prog = program_id_for_occurrence(occurrence) if occurrence else (getattr(class_template, 'program_id', None) if class_template else None)
+            if _base_prog and _base_prog in trialed_program_ids(alias, lead=lead):
+                return False, "This lead has already redeemed a free trial for this program."
+
         org = lead.organization if lead else (branch.organization if branch else None)
         policies = BookingPolicySet.objects.using(alias).filter(
             organization=org,
@@ -1795,6 +1805,18 @@ class CRMLeadService:
                 active_or_consumed_trials = TrialBooking.objects.using(alias).filter(
                     lead=lead
                 ).exclude(status__in=['CANCELLED', 'RESCHEDULED', 'DECLINED']).exclude(confirmation_status__in=['CANCELLED', 'DECLINED'])
+                # Trial cap is per-program: a Pilates trial must not count against a Bootcamp
+                # trial. Scope the count to the program of the class being booked (resolved via
+                # each trial's booked occurrence, else the lead's interested program).
+                from .services_bookings import program_id_for_occurrence
+                from .models_classes import ClassOccurrence as _CO
+                _prog_id = program_id_for_occurrence(occurrence) if occurrence else (getattr(class_template, 'program_id', None) if class_template else None)
+                if _prog_id:
+                    _cand = list(active_or_consumed_trials.values_list('id', 'class_occurrence_id', 'lead__interested_program_id'))
+                    _occ_ids = [c[1] for c in _cand if c[1]]
+                    _occ_prog = dict(_CO.objects.using(alias).filter(id__in=_occ_ids).values_list('id', 'class_template__program_id')) if _occ_ids else {}
+                    _keep = [c[0] for c in _cand if (_occ_prog.get(c[1]) or c[2]) == _prog_id]
+                    active_or_consumed_trials = active_or_consumed_trials.filter(id__in=_keep)
                 used_root_ids = set()
                 for tb in active_or_consumed_trials:
                     curr = tb

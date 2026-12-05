@@ -1617,7 +1617,8 @@ class MembershipLifecycleService:
 
         membership.end_date = new_end
         membership.status = 'ACTIVE'
-        membership.save(using=alias, update_fields=['end_date', 'status', 'updated_at'])
+        membership.reactivation_count = (membership.reactivation_count or 0) + 1
+        membership.save(using=alias, update_fields=['end_date', 'status', 'reactivation_count', 'updated_at'])
 
         end_dt = timezone.make_aware(datetime.combine(new_end, datetime.max.time()))
         membership.entitlements.using(alias).filter(status__in=['ACTIVE', 'EXPIRED']).update(

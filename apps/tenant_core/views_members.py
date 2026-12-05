@@ -381,8 +381,11 @@ def serialize_member(profile: UserProfile, alias: str = 'default', compact: bool
             'id': str(active_m.id),
             'plan_name': membership_name,
             'status': membership_status,
+            'lifecycle_status': 'FROZEN' if is_frozen else active_m.lifecycle_status,
             'start_date': start_date or '',
             'end_date': expiry_date or '',
+            'original_end_date': str(active_m.original_end_date) if active_m.original_end_date else (expiry_date or ''),
+            'reactivation_count': active_m.reactivation_count or 0,
             'is_trial': is_trial,
         }
     else:

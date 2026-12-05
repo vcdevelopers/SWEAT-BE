@@ -366,6 +366,7 @@ class MembershipSerializer(serializers.ModelSerializer):
     purchase_branch_name = serializers.ReadOnlyField(source='purchase_branch.name')
     contract_snapshot = MembershipContractSnapshotSerializer(read_only=True)
     entitlements = MembershipEntitlementSerializer(many=True, read_only=True)
+    lifecycle_status = serializers.ReadOnlyField()
 
     class Meta:
         model = Membership
@@ -390,7 +391,10 @@ class MembershipSerializer(serializers.ModelSerializer):
             'membership_number',
             'start_date',
             'end_date',
+            'original_end_date',
+            'reactivation_count',
             'status',
+            'lifecycle_status',
             'activated_at',
             'cancelled_at',
             'legacy_reference',

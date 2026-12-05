@@ -65,6 +65,9 @@ class Membership(models.Model):
     # extensions, freezes or reactivations. Anchors the one-year reactivation window
     # (Universal Package Expiry policy). Backfilled to end_date for pre-existing rows.
     original_end_date = models.DateField(null=True, blank=True)
+    # Denormalized count of paid post-expiry reactivations applied to this package. Drives the
+    # derived lifecycle_status without an extra query. Incremented by reactivate_membership().
+    reactivation_count = models.PositiveIntegerField(default=0)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='PENDING')
     activated_at = models.DateTimeField(null=True, blank=True)
     cancelled_at = models.DateTimeField(null=True, blank=True)
@@ -116,6 +119,28 @@ class Membership(models.Model):
         if self.program and self.program.organization:
             return self.program.organization
         return None
+
+    @property
+    def lifecycle_status(self) -> str:
+        """
+        Derived member-facing status (Universal Package Expiry policy), computed from fields
+        only (no extra query): ACTIVE / EXTENDED / REACTIVATED / EXPIRED / FROZEN / PENDING /
+        CANCELLED. EXTENDED = still on its first validity run but pushed past the original
+        expiry by a pre-expiry per-day extension; REACTIVATED = brought back after expiry by a
+        paid reactivation.
+        """
+        from django.utils import timezone
+        st = self.status
+        if st in ('CANCELLED', 'PENDING', 'FROZEN'):
+            return st
+        today = timezone.now().date()
+        if st == 'EXPIRED' or (self.end_date and self.end_date < today):
+            return 'EXPIRED'
+        if (self.reactivation_count or 0) > 0:
+            return 'REACTIVATED'
+        if self.end_date and self.original_end_date and self.end_date > self.original_end_date:
+            return 'EXTENDED'
+        return 'ACTIVE'
 
     @property
     def total_remaining_sessions(self) -> Decimal:

@@ -240,6 +240,7 @@ class CRMLeadService:
             pan_number = extra.pop('pan_number', None)
             attribution_from_extra = extra.pop('attribution', None)
             assignment_mode = extra.pop('assignment_mode', None)
+            initial_stage = extra.pop('initial_stage', None)
 
             if email:
                 email = validate_lead_email(email, required=False)
@@ -255,8 +256,9 @@ class CRMLeadService:
                 if phone:
                     contact_q |= Q(phone_normalized=phone)
                     clean_digits = re.sub(r'\D', '', str(phone))
-                    if len(clean_digits) == 10:
-                        contact_q |= Q(phone_normalized=f"+91{clean_digits}") | Q(phone_normalized=clean_digits)
+                    if len(clean_digits) >= 10:
+                        last10 = clean_digits[-10:]
+                        contact_q |= Q(phone_normalized=f"+91{last10}") | Q(phone_normalized=last10) | Q(phone_normalized__endswith=last10)
                 if email:
                     clean_email = email.strip().lower()
                     contact_q |= Q(email_normalized=clean_email)
@@ -324,17 +326,38 @@ class CRMLeadService:
                     existing_lead.email_normalized = email
                     update_fields.add('email_normalized')
 
-                # Re-activate lost or not interested leads on repeat inquiry
-                if existing_lead.current_status in ('LOST', 'NOT_INTERESTED'):
+                now_ts = timezone.now()
+                existing_lead.last_inquiry_at = now_ts
+                existing_lead.inquiry_count = (existing_lead.inquiry_count or 1) + 1
+                update_fields.add('last_inquiry_at')
+                update_fields.add('inquiry_count')
+
+                is_converted_lead = (
+                    existing_lead.current_status in ('CONVERTED', 'DEAL_DONE', 'SUBSCRIBED')
+                    or bool(getattr(existing_lead, 'converted_user_profile_id', None))
+                )
+
+                if not is_converted_lead:
+                    # Reactivate non-converted lead for a fresh sales cycle while preserving all prior history
                     old_status = existing_lead.current_status
-                    existing_lead.current_status = 'INTERESTED'
-                    update_fields.add('current_status')
+                    valid_stages = {choice[0] for choice in Lead.STATUSES}
+                    target_stage = initial_stage if (initial_stage and initial_stage in valid_stages) else 'NEW_LEAD'
+                    existing_lead.current_status = target_stage
+                    existing_lead.response_sla_status = 'PENDING'
+                    existing_lead.first_response_at = None
+                    existing_lead.first_response_time_seconds = None
+                    update_fields.update({
+                        'current_status',
+                        'response_sla_status',
+                        'first_response_at',
+                        'first_response_time_seconds',
+                    })
                     LeadStatusHistory.objects.using(alias).create(
                         lead=existing_lead,
                         from_status=old_status,
-                        to_status='INTERESTED',
+                        to_status=target_stage,
                         reason_code='REPEAT_INQUIRY_REACTIVATION',
-                        reason_text='Lead re-engaged via repeat inquiry submission',
+                        reason_text=f'Lead reactivated into {target_stage} via repeat enquiry submission',
                         changed_by_user=actor_user,
                     )
 
@@ -343,6 +366,86 @@ class CRMLeadService:
                     existing_lead.save(using=alias, update_fields=list(update_fields))
                 else:
                     existing_lead.save(using=alias, update_fields=['updated_at'])
+
+                # Assignment & RM Notification on Repeat Enquiry
+                if is_converted_lead:
+                    # Converted member: keep status CONVERTED and notify assigned RM first (or branch managers if unassigned)
+                    notify_target = existing_lead.assigned_sales_user
+                    if notify_target:
+                        send_in_app_notification(
+                            organization=organization,
+                            user=notify_target,
+                            notification_type='LEAD_ASSIGNED',
+                            title='Repeat Enquiry from Converted Member',
+                            message=f"{existing_lead.first_name} {existing_lead.last_name} submitted a new enquiry via {source_label}.",
+                            data={'lead_id': str(existing_lead.id), 'source': source_label, 'is_repeat_inquiry': True},
+                            deep_link=f"/crm/leads?lead_id={existing_lead.id}",
+                            idempotency_key=f"repeat_converted:{existing_lead.id}:{int(now_ts.timestamp())}",
+                            db_alias=alias,
+                        )
+                else:
+                    # Non-converted lead: assign to a new staff member per configured policy
+                    from .models_crm import CRMAgentAssignmentConfig
+                    from .services_lead_assignment import (
+                        LeadAutoAssignmentService,
+                        LeadAssignmentEligibilityService,
+                        LeadAssignmentExecutionService,
+                    )
+                    config = CRMAgentAssignmentConfig.objects.using(alias).filter(organization=organization).first()
+                    mode_allowed = config.assignment_mode_allowed if config else 'BOTH'
+                    strategy = config.auto_assignment_strategy if config else 'ROUND_ROBIN'
+                    effective_branch = existing_lead.branch or branch
+                    prev_rm_id = str(existing_lead.assigned_sales_user_id) if existing_lead.assigned_sales_user_id else None
+
+                    new_assignee = None
+                    assign_source = 'AUTO'
+                    assign_strategy = ''
+                    assign_reason = 'New staff assigned on repeat enquiry reactivation'
+
+                    if assigned_sales_user:
+                        is_valid, _ = LeadAssignmentEligibilityService.validate_assignee_eligibility(
+                            organization=organization,
+                            user=assigned_sales_user,
+                            branch=effective_branch,
+                            db_alias=alias,
+                        )
+                        if is_valid:
+                            new_assignee = assigned_sales_user
+                            assign_source = 'MANUAL'
+                            assign_reason = 'Assigned via repeat enquiry form/manual selection'
+                    elif mode_allowed in ('BOTH', 'AUTO') and strategy != 'MANUAL_ONLY':
+                        resolved_user, strat, reason_msg = LeadAutoAssignmentService.resolve_assignee(
+                            organization=organization,
+                            branch=effective_branch,
+                            db_alias=alias,
+                            exclude_user_ids=[prev_rm_id] if prev_rm_id else None,
+                        )
+                        new_assignee = resolved_user
+                        assign_strategy = strat
+                        assign_reason = reason_msg or assign_reason
+
+                    if new_assignee and str(new_assignee.id) != prev_rm_id:
+                        LeadAssignmentExecutionService.execute_assignment(
+                            lead=existing_lead,
+                            assigned_to_user=new_assignee,
+                            assignment_source=assign_source,
+                            assignment_strategy=assign_strategy,
+                            reason=assign_reason,
+                            actor_user=actor_user,
+                            db_alias=alias,
+                        )
+                    elif existing_lead.assigned_sales_user:
+                        send_in_app_notification(
+                            organization=organization,
+                            user=existing_lead.assigned_sales_user,
+                            notification_type='LEAD_ASSIGNED',
+                            title='Lead Re-enquired',
+                            message=f"{existing_lead.first_name} {existing_lead.last_name} submitted a repeat enquiry via {source_label}.",
+                            data={'lead_id': str(existing_lead.id), 'source': source_label, 'is_repeat_inquiry': True},
+                            deep_link=f"/crm/leads?lead_id={existing_lead.id}",
+                            idempotency_key=f"repeat_same_rm:{existing_lead.id}:{int(now_ts.timestamp())}",
+                            db_alias=alias,
+                        )
 
                 if billing_name or gst_number or pan_number:
                     cp, created_cp = LeadCommercialProfile.objects.using(alias).get_or_create(
@@ -565,6 +668,8 @@ class CRMLeadService:
                 email_normalized=email,
                 current_status='NEW_LEAD',
                 assigned_sales_user=assigned_sales_user,
+                last_inquiry_at=timezone.now(),
+                inquiry_count=1,
                 **extra,
             )
 
@@ -878,7 +983,7 @@ class CRMLeadService:
         events.append({
             'id': f"lead-created-{lead.id}",
             'event_type': 'LEAD_CREATED',
-            'occurred_at': lead.created_at.isoformat(),
+            'occurred_at': (lead.created_at or timezone.now()).isoformat(),
             'title': 'Lead Created',
             'description': f"Lead profile created ({lead.first_name} {lead.last_name})",
             'actor': 'System' if not lead.referred_by_user else str(lead.referred_by_user),
@@ -896,8 +1001,8 @@ class CRMLeadService:
             events.append({
                 'id': f"status-{sh.id}",
                 'event_type': 'STATUS_CHANGE',
-                'occurred_at': sh.changed_at.isoformat(),
-                'title': f"Status changed to {sh.to_status.replace('_', ' ').title()}",
+                'occurred_at': (sh.changed_at or timezone.now()).isoformat(),
+                'title': f"Status changed to {(sh.to_status or 'UNKNOWN').replace('_', ' ').title()}",
                 'description': sh.reason_text or f"Transitioned from {sh.from_status or 'None'}",
                 'actor': actor_name,
                 'channel': 'CRM',
@@ -915,7 +1020,7 @@ class CRMLeadService:
             events.append({
                 'id': f"assign-{la.id}",
                 'event_type': 'ASSIGNMENT',
-                'occurred_at': la.assigned_at.isoformat(),
+                'occurred_at': (la.assigned_at or timezone.now()).isoformat(),
                 'title': f"Assigned to {target_name}",
                 'description': f"Role: {la.assignment_type} assignment",
                 'actor': by_name,
@@ -962,11 +1067,11 @@ class CRMLeadService:
             events.append({
                 'id': f"attr-{attr.id}",
                 'event_type': 'ATTRIBUTION_CAPTURED',
-                'occurred_at': attr.captured_at.isoformat(),
+                'occurred_at': (attr.captured_at or timezone.now()).isoformat(),
                 'title': (
                     f"Meta Form Submission: {form_name}"
                     if (attr.platform == 'META' and form_name)
-                    else f"Attribution: {attr.touch_type.replace('_', ' ').title()}"
+                    else f"Attribution: {(attr.touch_type or 'TOUCH').replace('_', ' ').title()}"
                 ),
                 'description': '\n'.join(desc_lines),
                 'actor': 'Marketing Engine',
@@ -995,9 +1100,9 @@ class CRMLeadService:
             events.append({
                 'id': f"trial-{tb.id}",
                 'event_type': 'TRIAL_BOOKED',
-                'occurred_at': tb.created_at.isoformat(),
+                'occurred_at': (tb.created_at or timezone.now()).isoformat(),
                 'title': "Trial Session Booked",
-                'description': f"Scheduled for {tb.scheduled_start.strftime('%d %b %Y %H:%M')}",
+                'description': f"Scheduled for {tb.scheduled_start.strftime('%d %b %Y %H:%M')}" if tb.scheduled_start else "Trial session scheduled",
                 'actor': 'Staff',
                 'channel': tb.booking_source or 'FRONT_DESK',
                 'metadata': {
@@ -1005,7 +1110,7 @@ class CRMLeadService:
                     'status': tb.status,
                     'confirmation_status': tb.confirmation_status,
                     'branch': tb.branch.name if tb.branch else None,
-                    'start': tb.scheduled_start.isoformat(),
+                    'start': tb.scheduled_start.isoformat() if tb.scheduled_start else None,
                 },
             })
             for tsh in TrialStatusHistory.objects.using(alias).filter(trial_booking=tb).select_related('changed_by_user'):
@@ -1102,13 +1207,13 @@ class CRMLeadService:
             events.append({
                 'id': f"act-{act.id}",
                 'event_type': ev_type,
-                'occurred_at': act.activity_at.isoformat(),
+                'occurred_at': (act.activity_at or timezone.now()).isoformat(),
                 'title': (
                     "AI Reminder Call"
                     if is_reminder_act
                     else "Repeat Lead Enquiry"
                     if is_repeat_inquiry
-                    else f"{act.activity_type.replace('_', ' ').title()}"
+                    else f"{(act.activity_type or 'OTHER').replace('_', ' ').title()}"
                 ),
                 'description': (act.notes or act.outcome or '') if is_repeat_inquiry else (act.outcome or act.notes or ''),
                 'actor': act_user,
@@ -1136,16 +1241,20 @@ class CRMLeadService:
             events.append({
                 'id': f"task-{task.id}",
                 'event_type': 'FOLLOWUP_TASK',
-                'occurred_at': task.created_at.isoformat(),
-                'title': f"Follow-up Scheduled: {task.task_type.replace('_', ' ').title()}",
-                'description': f"Due at {task.due_at.strftime('%d %b %Y %H:%M')} • Assigned to {assigned_name}",
+                'occurred_at': (task.created_at or timezone.now()).isoformat(),
+                'title': f"Follow-up Scheduled: {(task.task_type or 'TASK').replace('_', ' ').title()}",
+                'description': (
+                    f"Due at {task.due_at.strftime('%d %b %Y %H:%M')} • Assigned to {assigned_name}"
+                    if task.due_at
+                    else f"Assigned to {assigned_name}"
+                ),
                 'actor': assigned_name,
                 'channel': 'TASK',
                 'metadata': {
                     'task_type': task.task_type,
                     'priority': task.priority,
                     'status': task.status,
-                    'due_at': task.due_at.isoformat(),
+                    'due_at': task.due_at.isoformat() if task.due_at else None,
                 },
             })
             if task.status == 'COMPLETED':
@@ -1172,13 +1281,14 @@ class CRMLeadService:
             )
             from .security_utils import mask_communication_identifier
             masked_recipient = mask_communication_identifier(request, comm.channel, comm.recipient)
-            title = f"{comm.channel.title()} ({comm.direction.title()}): {comm.status.title()}"
+            title = f"{(comm.channel or 'MESSAGE').title()} ({(comm.direction or 'OUTBOUND').title()}): {(comm.status or 'SENT').title()}"
+            body_snap = comm.body_snapshot or ''
             events.append({
                 'id': f"comm-{comm.id}",
-                'event_type': f"COMMUNICATION_{comm.direction}",
-                'occurred_at': (comm.sent_at or comm.received_at or comm.created_at).isoformat(),
+                'event_type': f"COMMUNICATION_{comm.direction or 'OUTBOUND'}",
+                'occurred_at': (comm.sent_at or comm.received_at or comm.created_at or timezone.now()).isoformat(),
                 'title': title,
-                'description': comm.body_snapshot[:120] + ('...' if len(comm.body_snapshot) > 120 else ''),
+                'description': body_snap[:120] + ('...' if len(body_snap) > 120 else ''),
                 'actor': actor_name,
                 'channel': comm.channel,
                 'metadata': {
@@ -1208,7 +1318,7 @@ class CRMLeadService:
                     call_sessions = list(CallSession.objects.using(alias).filter(lead=lead).order_by('-started_at'))
             has_trial_booking = TrialBooking.objects.using(alias).filter(lead=lead).exists()
             for cs in call_sessions:
-                status_label = cs.status.replace('_', ' ').title()
+                status_label = (cs.status or 'UNKNOWN').replace('_', ' ').title()
                 call_meta = cs.metadata if isinstance(cs.metadata, dict) else {}
                 call_type = str(call_meta.get('call_type') or call_meta.get('type') or call_meta.get('purpose') or '').upper()
                 is_reminder = 'REMINDER' in call_type or 'reminder' in str(call_meta).lower()
@@ -1267,9 +1377,10 @@ class CRMLeadService:
                         + (f" Notes: {cs.disposition_notes}" if cs.disposition_notes else "")
                     ).strip()
                 else:
-                    actor_label = f"{cs.provider.title()} Voice Agent (Mahek)"
+                    provider_label = (cs.provider or 'Voice').title()
+                    actor_label = f"{provider_label} Voice Agent (Mahek)"
                     desc = call_summary or (
-                        (f"Duration: {int(cs.duration_seconds)}s • Provider: {cs.provider}" + (
+                        (f"Duration: {int(cs.duration_seconds or 0)}s • Provider: {cs.provider or 'Voice'}" + (
                             f" • Turns: {len(cs.transcript)}" if isinstance(cs.transcript, list) else ""
                         )) if not is_unanswered else f"Call outcome: {status_label}. No answer from recipient."
                     )

@@ -695,6 +695,8 @@ def _apply_mapping(event, mapping, alias, actor_user, is_live: bool = False):
         }
 
     allow_dedup = (mapping.repeat_policy != 'CREATE_NEW')
+    if allow_dedup:
+        extra['initial_stage'] = getattr(mapping, 'initial_stage', 'NEW_LEAD') or 'NEW_LEAD'
     lead = CRMLeadService.create_lead(
         organization=event.organization, first_name=mapped['first_name'], last_name=mapped['last_name'],
         email=email, phone=phone, branch=branch, lead_source=mapping.lead_source,

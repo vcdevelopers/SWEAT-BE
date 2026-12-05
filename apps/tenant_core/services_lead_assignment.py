@@ -363,6 +363,7 @@ class LeadAutoAssignmentService:
         organization: Organization,
         branch: Optional[Branch] = None,
         db_alias: Optional[str] = None,
+        exclude_user_ids: Optional[List[str]] = None,
     ) -> Tuple[Optional[TenantUser], str, Optional[str]]:
         """
         Determines the assigned representative according to tenant CRM assignment config.
@@ -397,6 +398,11 @@ class LeadAutoAssignmentService:
             )
 
             available_candidates = [c for c in candidates if c['is_available']]
+            if exclude_user_ids and len(available_candidates) > 1:
+                excluded_set = {str(uid) for uid in exclude_user_ids if uid}
+                filtered = [c for c in available_candidates if str(c['user_id']) not in excluded_set]
+                if filtered:
+                    available_candidates = filtered
 
             if not available_candidates:
                 if config.allow_unassigned_fallback:

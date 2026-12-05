@@ -146,6 +146,8 @@ class LeadSerializer(serializers.ModelSerializer):
             'priority_score',
             'last_contacted_at',
             'last_activity_at',
+            'last_inquiry_at',
+            'inquiry_count',
             'response_sla_breached_at',
             'stage_sla_breached_at',
         ]

@@ -506,8 +506,17 @@ class LeadViewSet(viewsets.ModelViewSet):
     }
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ['first_name', 'last_name', 'phone_normalized', 'email_normalized', 'company_name']
-    ordering_fields = ['created_at', 'first_name', 'current_status']
-    ordering = ['-created_at']
+    ordering_fields = ['created_at', 'last_inquiry_at', '_effective_inquiry_at', 'first_name', 'current_status']
+    ordering = ['-_effective_inquiry_at', '-created_at']
+
+    def filter_queryset(self, queryset):
+        qs = super().filter_queryset(queryset)
+        ordering_param = self.request.query_params.get('ordering', '')
+        if ordering_param in ('-created_at', ''):
+            qs = qs.order_by('-_effective_inquiry_at', '-created_at')
+        elif ordering_param == 'created_at':
+            qs = qs.order_by('_effective_inquiry_at', 'created_at')
+        return qs
 
     def get_queryset(self):
         alias = _get_db(self.request)
@@ -518,6 +527,7 @@ class LeadViewSet(viewsets.ModelViewSet):
         ).prefetch_related('attributions')
         # Surface each lead's most recent call outcome (disposition) in the list without N+1.
         from django.db.models import OuterRef, Subquery
+        from django.db.models.functions import Coalesce
         from .models_crm import CallSession
         _latest_call = CallSession.objects.filter(lead=OuterRef('pk')).exclude(
             disposition=''
@@ -525,6 +535,7 @@ class LeadViewSet(viewsets.ModelViewSet):
         qs = qs.annotate(
             _last_call_disposition=Subquery(_latest_call.values('disposition')[:1]),
             _last_call_at=Subquery(_latest_call.values('disposition_submitted_at')[:1]),
+            _effective_inquiry_at=Coalesce('last_inquiry_at', 'created_at'),
         )
         if org:
             qs = qs.filter(organization=org)
@@ -697,9 +708,9 @@ class LeadViewSet(viewsets.ModelViewSet):
         date_from = self.request.query_params.get('date_from') or self.request.query_params.get('start_date')
         date_to = self.request.query_params.get('date_to') or self.request.query_params.get('end_date')
         if date_from:
-            qs = qs.filter(created_at__date__gte=date_from)
+            qs = qs.filter(_effective_inquiry_at__date__gte=date_from)
         if date_to:
-            qs = qs.filter(created_at__date__lte=date_to)
+            qs = qs.filter(_effective_inquiry_at__date__lte=date_to)
 
         sla_param = self.request.query_params.get('sla_status')
         if sla_param:
@@ -776,6 +787,7 @@ class LeadViewSet(viewsets.ModelViewSet):
         if assignment_mode:
             extra_fields['assignment_mode'] = assignment_mode
 
+        update_if_duplicate = str(self.request.data.get('update_if_duplicate', '')).lower() in ('true', '1', 'yes')
         try:
             lead = CRMLeadService.create_lead(
                 organization=org,
@@ -789,7 +801,7 @@ class LeadViewSet(viewsets.ModelViewSet):
                 actor_user=self.request.user if is_staff_manual else None,
                 extra_fields=extra_fields,
                 attribution_data=serializer.validated_data.get('attribution'),
-                block_if_duplicate=is_staff_manual,
+                block_if_duplicate=(is_staff_manual and not update_if_duplicate),
                 enforce_assignee_eligibility=not assign_to_creator,
                 db_alias=alias,
             )

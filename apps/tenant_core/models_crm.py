@@ -192,6 +192,8 @@ class Lead(models.Model):
         choices=[('PENDING', 'Pending'), ('MET', 'Met'), ('BREACHED', 'Breached')],
         default='PENDING',
     )
+    last_inquiry_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    inquiry_count = models.PositiveIntegerField(default=1)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
 

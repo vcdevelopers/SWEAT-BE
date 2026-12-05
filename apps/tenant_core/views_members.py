@@ -369,15 +369,25 @@ def serialize_member(profile: UserProfile, alias: str = 'default', compact: bool
 
         start_date = str(active_m.start_date) if active_m.start_date else None
         expiry_date = str(active_m.end_date) if active_m.end_date else None
+        pv = active_m.package_version
+        is_trial = bool(
+            pv and (
+                getattr(pv, 'is_trial', False)
+                or getattr(pv, 'is_trial_package', False)
+                or getattr(pv, 'only_for_trial', False)
+            )
+        )
         active_plan = {
             'id': str(active_m.id),
             'plan_name': membership_name,
             'status': membership_status,
             'start_date': start_date or '',
             'end_date': expiry_date or '',
+            'is_trial': is_trial,
         }
     else:
         membership_status = 'INACTIVE'
+        is_trial = False
 
     display_package_name = format_program_package_name(program_name, package_name)
 
@@ -528,6 +538,7 @@ def serialize_member(profile: UserProfile, alias: str = 'default', compact: bool
         'program_name': program_name,
         'package_id': package_id,
         'package_name': package_name,
+        'is_trial': is_trial,
         'display_package_name': display_package_name,
         'display_name': display_package_name,
         'package_version_name': package_version_name,
@@ -2470,6 +2481,21 @@ class MemberViewSet(viewsets.ViewSet):
                 Q(joining_date__lte=date_to) | (Q(joining_date__isnull=True) & Q(created_at__date__lte=date_to))
             )
 
+        # Plan type filter: 'all' (default), 'memberships_only' (exclude trials), 'trial_only' (trials only)
+        plan_type = (request.query_params.get('plan_type') or 'all').strip().lower()
+        trial_q = (
+            Q(package_version__is_trial=True)
+            | Q(package_version__is_trial_package=True)
+            | Q(package_version__only_for_trial=True)
+        )
+
+        def _apply_plan_type_to_membership_qs(m_qs):
+            if plan_type in ('memberships_only', 'paid'):
+                return m_qs.exclude(trial_q)
+            if plan_type in ('trial_only', 'trial'):
+                return m_qs.filter(trial_q)
+            return m_qs
+
         # Active freeze membership IDs
         active_freeze_mem_ids = set(MembershipFreeze.objects.using(alias).filter(
             status='ACTIVE',
@@ -2478,10 +2504,10 @@ class MemberViewSet(viewsets.ViewSet):
         ).values_list('membership_id', flat=True))
 
         active_profile_ids_cache = None
-        def _get_active_profile_ids():
+        def _get_active_profile_ids(apply_plan_type: bool = True):
             nonlocal active_profile_ids_cache
-            if active_profile_ids_cache is None:
-                active_profile_ids_cache = set(Membership.objects.using(alias).filter(
+            if not apply_plan_type:
+                return set(Membership.objects.using(alias).filter(
                     status='ACTIVE'
                 ).filter(
                     Q(end_date__gte=today) | Q(end_date__isnull=True)
@@ -2490,6 +2516,18 @@ class MemberViewSet(viewsets.ViewSet):
                 ).exclude(
                     id__in=active_freeze_mem_ids
                 ).values_list('user_profile_id', flat=True))
+            if active_profile_ids_cache is None:
+                m_qs = Membership.objects.using(alias).filter(
+                    status='ACTIVE'
+                ).filter(
+                    Q(end_date__gte=today) | Q(end_date__isnull=True)
+                ).exclude(
+                    status='FROZEN'
+                ).exclude(
+                    id__in=active_freeze_mem_ids
+                )
+                m_qs = _apply_plan_type_to_membership_qs(m_qs)
+                active_profile_ids_cache = set(m_qs.values_list('user_profile_id', flat=True))
             return active_profile_ids_cache
 
         # Status filter
@@ -2498,7 +2536,7 @@ class MemberViewSet(viewsets.ViewSet):
         if status_param and status_param not in ['all', 'ALL']:
             st = status_param.upper()
             if st == 'ACTIVE':
-                if search and search.strip():
+                if search and search.strip() and plan_type not in ('memberships_only', 'paid', 'trial_only', 'trial'):
                     qs = qs.filter(Q(id__in=_get_active_profile_ids()) | Q(member_status='ACTIVE') | Q(user__status='ACTIVE'))
                 else:
                     qs = qs.filter(id__in=_get_active_profile_ids())
@@ -2603,7 +2641,7 @@ class MemberViewSet(viewsets.ViewSet):
                 qs = qs.filter(id__in=frozen_ids)
             elif quick_view == 'expiring_soon':
                 soon = today + timedelta(days=30)
-                exp_ids = set(Membership.objects.using(alias).filter(
+                exp_soon_qs = Membership.objects.using(alias).filter(
                     status='ACTIVE',
                     end_date__gte=today,
                     end_date__lte=soon
@@ -2611,24 +2649,31 @@ class MemberViewSet(viewsets.ViewSet):
                     status='FROZEN'
                 ).exclude(
                     id__in=active_freeze_mem_ids
-                ).values_list('user_profile_id', flat=True))
+                )
+                exp_soon_qs = _apply_plan_type_to_membership_qs(exp_soon_qs)
+                exp_ids = set(exp_soon_qs.values_list('user_profile_id', flat=True))
                 qs = qs.filter(id__in=exp_ids)
             elif quick_view == 'expired':
-                act_ids = _get_active_profile_ids()
+                act_ids = _get_active_profile_ids(apply_plan_type=False)
                 frozen_ids = set(Membership.objects.using(alias).filter(
                     Q(status='FROZEN') | Q(id__in=active_freeze_mem_ids)
                 ).values_list('user_profile_id', flat=True))
                 excluded_ids = act_ids | frozen_ids
 
-                exp_profile_ids = set(Membership.objects.using(alias).filter(
+                exp_qs = Membership.objects.using(alias).filter(
                     Q(status='EXPIRED') | (Q(status='ACTIVE') & Q(end_date__lt=today))
                 ).exclude(
                     user_profile_id__in=excluded_ids
-                ).values_list('user_profile_id', flat=True))
-
-                qs = qs.filter(
-                    Q(id__in=exp_profile_ids) | (Q(member_status='EXPIRED') & ~Q(id__in=excluded_ids))
                 )
+                exp_qs = _apply_plan_type_to_membership_qs(exp_qs)
+                exp_profile_ids = set(exp_qs.values_list('user_profile_id', flat=True))
+
+                if plan_type in ('memberships_only', 'paid', 'trial_only', 'trial'):
+                    qs = qs.filter(id__in=exp_profile_ids)
+                else:
+                    qs = qs.filter(
+                        Q(id__in=exp_profile_ids) | (Q(member_status='EXPIRED') & ~Q(id__in=excluded_ids))
+                    )
             elif quick_view == 'outstanding':
                 debt_profile_ids = set(Order.objects.using(alias).filter(
                     status='PARTIALLY_PAID',

@@ -987,20 +987,9 @@ class CallDispositionView(APIView):
             if not session.user_phone_number and (caller_phone or (resolved_lead and resolved_lead.phone_normalized)):
                 session.user_phone_number = caller_phone or resolved_lead.phone_normalized
                 update_fields.append('user_phone_number')
-            session.save(update_fields=update_fields)
 
-            # First-contact claim: when a rep submits the after-call disposition for an
-            # UNASSIGNED lead, the lead becomes theirs. Savepoint-wrapped so a DB hiccup
-            # here can never poison the disposition transaction / affect the call flow.
-            _claim_lead = session.lead or resolved_lead
-            if _claim_lead and user and not getattr(_claim_lead, 'assigned_sales_user_id', None):
-                try:
-                    from django.db import transaction as _txn
-                    with _txn.atomic():
-                        _claim_lead.assigned_sales_user = user
-                        _claim_lead.save(update_fields=['assigned_sales_user'])
-                except Exception:
-                    pass
+            _alias = get_tenant_db_alias() or 'default'
+            session.save(using=_alias, update_fields=update_fields)
 
             # Match or auto-create Lead if session has no lead (never auto-create if phone belongs to an existing Member)
             lead = session.lead
@@ -1036,7 +1025,7 @@ class CallDispositionView(APIView):
                             )
                         if lead:
                             session.lead = lead
-                            session.save(update_fields=['lead'])
+                            session.save(using=_alias, update_fields=['lead'])
 
             # Create LeadActivity, audit stage history, and advance status
             if lead:

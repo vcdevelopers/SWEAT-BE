@@ -290,7 +290,8 @@ def mask_phone_if_restricted(
 MASKED_EMAIL_PLACEHOLDER = 'Email hidden'
 
 
-def mask_email_address(raw_email):
+def mask_email_address(raw_email: Optional[str]) -> str:
+    """Partially mask an email, e.g. john.doe@gmail.com -> j***@g***.com."""
     val = str(raw_email or '').strip()
     if not val:
         return ''
@@ -306,11 +307,12 @@ def mask_email_address(raw_email):
     return local_masked + '@' + domain_masked
 
 
-def can_view_email(request, target_user_id=None, user=None, db_alias=None):
+def can_view_email(request, target_user_id=None, user=None, db_alias=None) -> bool:
     return can_view_sensitive_field(request, 'email', target_user_id=target_user_id, user=user, db_alias=db_alias)
 
 
-def mask_email_if_restricted(request, raw_email, target_user_id=None, user=None, db_alias=None):
+def mask_email_if_restricted(request, raw_email, target_user_id=None, user=None, db_alias=None) -> str:
+    """Full email if the user holds 'core.privacy.view_email'; otherwise partially masked."""
     if not raw_email:
         return ''
     raw_str = str(raw_email).strip()

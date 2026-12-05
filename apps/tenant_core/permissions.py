@@ -229,7 +229,19 @@ class TenantRBACPermission(permissions.BasePermission):
         user = request.user
         user_type = getattr(user, 'user_type', None) or getattr(user, 'role', '').upper()
         user_role = str(getattr(user, 'role', '')).lower()
+        # Dual admin+member accounts: a user who also holds an ACTIVE staff/admin role
+        # (e.g. ORG_ADMIN on an account whose user_type self-heals to MEMBER because it
+        # has an active membership) must not be caught by the MEMBER/LEAD self-owned gate.
+        # Treat them as staff and fall through to the normal RBAC object-level checks below.
+        _has_staff_role = False
         if user_type in ('MEMBER', 'LEAD') or user_role in ('member', 'lead'):
+            try:
+                from apps.tenant_core.security_utils import get_user_role_codes
+                _role_codes = {str(r).upper() for r in get_user_role_codes(request)}
+                _has_staff_role = bool(_role_codes - {'MEMBER', 'LEAD'})
+            except Exception:
+                _has_staff_role = False
+        if (user_type in ('MEMBER', 'LEAD') or user_role in ('member', 'lead')) and not _has_staff_role:
             # SEC-01/SEC-02 FIX: Object-level access for MEMBER/LEAD is strictly self-owned.
             # The wildcard SAFE_METHODS fallback has been removed — it allowed any authenticated
             # member to read any object in the tenant by issuing a GET request.

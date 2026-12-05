@@ -6177,8 +6177,9 @@ class MobileMembershipActionsView(APIView):
         pol_cfg = MembershipLifecycleService.get_policy_config(org, db_alias=alias)
         ext_max_days = int(pol_cfg.extension_max_days or 90)
         ext_min_days = int(pol_cfg.extension_min_days or 1)
-        ext_fee_per_day = float(pol_cfg.extension_per_day_fee or 35.0)
-        ext_activation_fee = float(pol_cfg.extension_activation_fee or 200.0)
+        ext_fee_per_day = float(pol_cfg.extension_per_day_fee or 50.0)
+        ext_activation_fee = float(pol_cfg.extension_activation_fee or 0.0)
+        ext_tax_inclusive = bool(getattr(pol_cfg, 'charges_tax_inclusive', True))
 
         # Build dynamic extension options (preset tiers + date picker allowance up to ext_max_days)
         ext_options_list = ext_cfg.get('available_options')
@@ -6186,14 +6187,23 @@ class MobileMembershipActionsView(APIView):
             preset_days = [d for d in [7, 14, 30, 60, 90] if d <= ext_max_days]
             ext_options_list = []
             for d in preset_days:
-                b_fee = round(ext_fee_per_day * d, 2)
-                t_amt = round(b_fee * (tax_pct / 100.0), 2)
+                gross = round(ext_fee_per_day * d, 2)
+                if ext_tax_inclusive:
+                    # Member pays exactly ₹(fee_per_day × days); GST is a component inside it.
+                    total = gross
+                    b_fee = round(total / (1.0 + tax_pct / 100.0), 2)
+                    t_amt = round(total - b_fee, 2)
+                else:
+                    b_fee = gross
+                    t_amt = round(b_fee * (tax_pct / 100.0), 2)
+                    total = round(b_fee + t_amt, 2)
                 ext_options_list.append({
                     'days': d,
                     'base_fee': b_fee,
                     'tax_pct': tax_pct,
                     'tax_amount': t_amt,
-                    'total_fee': round(b_fee + t_amt, 2),
+                    'total_fee': total,
+                    'tax_inclusive': ext_tax_inclusive,
                     'name': f"{d} Days Extension",
                 })
 
@@ -6499,9 +6509,11 @@ class MobileMembershipActionsView(APIView):
                 'max_days': ext_max_days,
                 'fee_per_day': ext_fee_per_day,
                 'activation_fee': ext_activation_fee,
+                'tax_inclusive': ext_tax_inclusive,
+                'tax_pct': tax_pct,
                 'max_extension_date': ((active_m.end_date + timedelta(days=ext_max_days)).isoformat() if active_m and active_m.end_date else None),
                 'requires_approval': False,
-                'policy_note': f'Self-service extensions on the mobile app are permitted up to {ext_max_days} days as configured.',
+                'policy_note': f'Self-service extensions on the mobile app are permitted up to {ext_max_days} days as configured. Fee is ₹{ext_fee_per_day:.0f}/day inclusive of taxes.',
             },
             'freeze_options': {
                 'enabled': freeze_enabled,
@@ -7282,12 +7294,21 @@ class MobileMembershipExtendView(APIView):
         is_expired = (active_m.status == 'EXPIRED' or (active_m.end_date and active_m.end_date < today_date))
         activation_fee = pol_cfg.extension_activation_fee if is_expired else Decimal('0.00')
 
+        # Under the Universal Package Expiry policy, the standard per-day extension fee is
+        # TAX-INCLUSIVE: the amount the member pays already contains GST (recorded as a
+        # component, not added on top). Studio-configured custom tiers keep their explicit
+        # pre-tax base + tax-on-top (legacy) semantics.
         if matched_base_fee is None:
-            fee_per_day = pol_cfg.extension_per_day_fee or Decimal('35.00')
-            matched_base_fee = activation_fee + (fee_per_day * Decimal(days))
-
-        tax_amount = round(matched_base_fee * (tax_pct / Decimal('100.0')), 2)
-        total_fee = matched_base_fee + tax_amount
+            inclusive = bool(getattr(pol_cfg, 'charges_tax_inclusive', True))
+            fee_per_day = pol_cfg.extension_per_day_fee or Decimal('50.00')
+            gross = activation_fee + (fee_per_day * Decimal(days))
+            matched_base_fee, tax_amount, total_fee = MembershipLifecycleService.split_charge_tax(
+                gross, tax_pct, inclusive
+            )
+        else:
+            matched_base_fee, tax_amount, total_fee = MembershipLifecycleService.split_charge_tax(
+                matched_base_fee, tax_pct, inclusive=False
+            )
 
         # If zero fee, extend immediately
         if total_fee <= Decimal('0.00'):

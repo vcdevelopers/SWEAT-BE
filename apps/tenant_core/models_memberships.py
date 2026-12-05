@@ -61,6 +61,10 @@ class Membership(models.Model):
     membership_number = models.CharField(max_length=100, unique=True, db_index=True)
     start_date = models.DateField()
     end_date = models.DateField()
+    # The package's ORIGINAL validity end date, captured at activation and never shifted by
+    # extensions, freezes or reactivations. Anchors the one-year reactivation window
+    # (Universal Package Expiry policy). Backfilled to end_date for pre-existing rows.
+    original_end_date = models.DateField(null=True, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='PENDING')
     activated_at = models.DateTimeField(null=True, blank=True)
     cancelled_at = models.DateTimeField(null=True, blank=True)
@@ -97,6 +101,10 @@ class Membership(models.Model):
             orig = Membership.objects.using(db).filter(pk=self.pk).first()
             if orig and orig.purchase_branch_id != self.purchase_branch_id:
                 raise ValidationError("purchase_branch is immutable and cannot be modified.")
+        # Capture the package's original validity once. It anchors the one-year reactivation
+        # window and is never shifted by extensions/freezes/reactivations.
+        if self.original_end_date is None and self.end_date is not None:
+            self.original_end_date = self.end_date
         super().save(*args, **kwargs)
 
     @property
@@ -642,12 +650,13 @@ class MembershipPolicyConfig(models.Model):
 
     # Validity Extension Settings
     extension_per_day_fee = models.DecimalField(
-        max_digits=12, decimal_places=2, default=Decimal('35.00'),
-        help_text="Standard per-day validity extension fee"
+        max_digits=12, decimal_places=2, default=Decimal('50.00'),
+        help_text="Per-day validity extension fee (tax-inclusive when charges_tax_inclusive is set)"
     )
     extension_activation_fee = models.DecimalField(
-        max_digits=12, decimal_places=2, default=Decimal('200.00'),
-        help_text="Activation surcharge mandatory when extending an already expired package"
+        max_digits=12, decimal_places=2, default=Decimal('0.00'),
+        help_text="Legacy one-time activation surcharge on expired-package extensions. Set to 0 "
+                  "under the Universal Package Expiry policy (reactivation uses reactivation_fee instead)."
     )
     extension_min_days = models.IntegerField(
         default=1,
@@ -655,11 +664,33 @@ class MembershipPolicyConfig(models.Model):
     )
     extension_max_days = models.IntegerField(
         default=90,
-        help_text="Maximum allowed validity extension days in a single extension"
+        help_text="Maximum allowed validity extension days in a single pre-expiry extension"
     )
     extension_requires_remaining_sessions = models.BooleanField(
         default=True,
         help_text="Strictly require at least 1 remaining unconsumed session to allow extension"
+    )
+
+    # Universal Package Expiry / Reactivation Settings
+    # All charges below are treated as TAX-INCLUSIVE when charges_tax_inclusive is True
+    # (the displayed amount already contains GST; tax is recorded as a component, not added on top).
+    charges_tax_inclusive = models.BooleanField(
+        default=True,
+        help_text="When set, extension and reactivation fees are tax-inclusive (GST is a component "
+                  "inside the fee, not added on top)."
+    )
+    reactivation_fee = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal('999.00'),
+        help_text="Flat fee to reactivate an EXPIRED package for one reactivation period (tax-inclusive)."
+    )
+    reactivation_period_days = models.IntegerField(
+        default=90,
+        help_text="Validity (in days) granted by each paid reactivation."
+    )
+    reactivation_window_days = models.IntegerField(
+        default=365,
+        help_text="Maximum window, measured from the ORIGINAL expiry date, during which a package "
+                  "may be reactivated. After this window the package is permanently expired."
     )
 
     # Freeze Settings

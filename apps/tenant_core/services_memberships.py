@@ -514,11 +514,15 @@ class MembershipLifecycleService:
         config, _ = MembershipPolicyConfig.objects.using(alias).get_or_create(
             organization=org,
             defaults={
-                'extension_per_day_fee': Decimal('35.00'),
-                'extension_activation_fee': Decimal('200.00'),
+                'extension_per_day_fee': Decimal('50.00'),
+                'extension_activation_fee': Decimal('0.00'),
                 'extension_min_days': 1,
                 'extension_max_days': 90,
                 'extension_requires_remaining_sessions': True,
+                'charges_tax_inclusive': True,
+                'reactivation_fee': Decimal('999.00'),
+                'reactivation_period_days': 90,
+                'reactivation_window_days': 365,
                 'freeze_per_day_fee': Decimal('25.00'),
                 'freeze_min_days': 3,
                 'freeze_max_days': 60,
@@ -527,6 +531,29 @@ class MembershipLifecycleService:
             }
         )
         return config
+
+    @staticmethod
+    def split_charge_tax(amount, tax_pct, inclusive: bool):
+        """
+        Resolve a charge into (base_fee, tax_amount, total_fee) Decimals, 2dp.
+
+        inclusive=True:  `amount` is the tax-INCLUSIVE total the member pays; GST is
+                         backed out as a component (total unchanged).
+        inclusive=False: `amount` is the pre-tax base; GST is added on top.
+        """
+        from decimal import Decimal, ROUND_HALF_UP
+        q = Decimal('0.01')
+        amt = Decimal(str(amount or '0'))
+        pct = Decimal(str(tax_pct or '0'))
+        if inclusive:
+            total = amt.quantize(q, rounding=ROUND_HALF_UP)
+            base = (total / (Decimal('1') + pct / Decimal('100'))).quantize(q, rounding=ROUND_HALF_UP)
+            tax = (total - base).quantize(q, rounding=ROUND_HALF_UP)
+        else:
+            base = amt.quantize(q, rounding=ROUND_HALF_UP)
+            tax = (base * pct / Decimal('100')).quantize(q, rounding=ROUND_HALF_UP)
+            total = (base + tax).quantize(q, rounding=ROUND_HALF_UP)
+        return base, tax, total
 
     @classmethod
     def check_remaining_sessions(

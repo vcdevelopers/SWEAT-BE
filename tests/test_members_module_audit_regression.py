@@ -688,3 +688,106 @@ class MembersModuleAuditRegressionTestCase(APITestCase):
         self.assertEqual(res_future.status_code, status.HTTP_200_OK)
         self.assertEqual(res_future.json()['classes_count'], 0)
         self.assertEqual(len(res_future.json()['slots']), 0)
+
+    def test_renewals_plan_type_filter_excludes_and_isolates_trials(self):
+        """
+        GET /api/v1/tenant/members/ with plan_type=memberships_only|trial_only|all
+        correctly filters trial vs paid memberships across expiring_soon, expired, and active views.
+        """
+        today = timezone.now().date()
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {self.admin_token}",
+            HTTP_X_TENANT_SLUG=self.tenant.slug,
+        )
+
+        # Create a trial package version
+        pkg_trial, _ = Package.objects.using('tenant_test').get_or_create(
+            organization=self.org, program=self.prog, name="1 Trial Session", defaults={"code": "TRIAL1", "status": "ACTIVE"}
+        )
+        pkg_trial_v1, _ = PackageVersion.objects.using('tenant_test').get_or_create(
+            package=pkg_trial,
+            version_number=1,
+            defaults={
+                "name_snapshot": "1 Trial Session",
+                "duration_value": 7,
+                "duration_unit": "DAY",
+                "total_days": 7,
+                "is_trial": True,
+                "is_trial_package": True,
+                "status": "ACTIVE",
+                "effective_from": timezone.now(),
+                "created_by_user": self.admin_user,
+            },
+        )
+
+        def _make_member_with_membership(tag, pkg, pv, m_status, end_date):
+            u = TenantUser.objects.using('tenant_test').create(
+                email=f"{tag}@audit.test",
+                username=f"user_{tag}",
+                first_name=tag.capitalize(),
+                last_name="Test",
+                status="ACTIVE",
+                organization=self.org,
+            )
+            prof = UserProfile.objects.using('tenant_test').create(
+                user=u,
+                member_number=f"MEM-{tag.upper()}",
+                preferred_branch=self.branch,
+                member_status="ACTIVE" if m_status == "ACTIVE" else "EXPIRED",
+                member_type="MEMBER",
+            )
+            Membership.objects.using('tenant_test').create(
+                user_profile=prof,
+                program=self.prog,
+                package=pkg,
+                package_version=pv,
+                purchase_branch=self.branch,
+                home_branch=self.branch,
+                membership_number=f"MS-{tag.upper()}",
+                start_date=today - timedelta(days=10),
+                end_date=end_date,
+                status=m_status,
+            )
+            return prof
+
+        paid_exp_soon = _make_member_with_membership("paidsoon", self.pkg_standard, self.pkg_std_v1, "ACTIVE", today + timedelta(days=5))
+        trial_exp_soon = _make_member_with_membership("trialsoon", pkg_trial, pkg_trial_v1, "ACTIVE", today + timedelta(days=5))
+        paid_expired = _make_member_with_membership("paidexp", self.pkg_standard, self.pkg_std_v1, "EXPIRED", today - timedelta(days=5))
+        # Trial with future end_date but EXPIRED status (e.g. sessions exhausted)
+        trial_expired = _make_member_with_membership("trialexp", pkg_trial, pkg_trial_v1, "EXPIRED", today + timedelta(days=30))
+
+        # 1. expiring_soon + memberships_only -> paid_exp_soon only
+        res = self.client.get("/api/v1/tenant/members/?quick_view=expiring_soon&plan_type=memberships_only")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        ids = {r['id'] for r in res.json()['results']}
+        self.assertIn(str(paid_exp_soon.id), ids)
+        self.assertNotIn(str(trial_exp_soon.id), ids)
+
+        # 2. expiring_soon + trial_only -> trial_exp_soon only (with is_trial=True)
+        res = self.client.get("/api/v1/tenant/members/?quick_view=expiring_soon&plan_type=trial_only")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        rows = {r['id']: r for r in res.json()['results']}
+        self.assertIn(str(trial_exp_soon.id), rows)
+        self.assertNotIn(str(paid_exp_soon.id), rows)
+        self.assertTrue(rows[str(trial_exp_soon.id)]['is_trial'])
+
+        # 3. expired + memberships_only -> paid_expired only (excludes trial_expired)
+        res = self.client.get("/api/v1/tenant/members/?quick_view=expired&plan_type=memberships_only")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        ids = {r['id'] for r in res.json()['results']}
+        self.assertIn(str(paid_expired.id), ids)
+        self.assertNotIn(str(trial_expired.id), ids)
+
+        # 4. expired + all -> includes both paid_expired and trial_expired
+        res = self.client.get("/api/v1/tenant/members/?quick_view=expired&plan_type=all")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        ids = {r['id'] for r in res.json()['results']}
+        self.assertIn(str(paid_expired.id), ids)
+        self.assertIn(str(trial_expired.id), ids)
+
+        # 5. status=ACTIVE + memberships_only -> excludes trial_exp_soon
+        res = self.client.get("/api/v1/tenant/members/?status=ACTIVE&plan_type=memberships_only")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        ids = {r['id'] for r in res.json()['results']}
+        self.assertIn(str(paid_exp_soon.id), ids)
+        self.assertNotIn(str(trial_exp_soon.id), ids)

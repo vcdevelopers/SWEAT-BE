@@ -117,6 +117,8 @@ class MembershipViewSet(viewsets.ModelViewSet):
         'reverse_entitlement': 'core.users.edit',
         'freeze': 'core.users.edit',
         'extend': 'core.users.edit',
+        'reactivate': 'core.users.edit',
+        'reactivation_quote': 'core.users.view',
         'calculate_extension': 'core.users.view',
         'calculate_freeze': 'core.users.view',
     }
@@ -317,6 +319,33 @@ class MembershipViewSet(viewsets.ModelViewSet):
                 'membership': MembershipSerializer(updated_membership).data,
                 'extension': MembershipExtensionSerializer(extension).data,
                 'message': f"Membership validity successfully extended by {data['days']} days.",
+            }, status=status.HTTP_200_OK)
+        except ValidationError as exc:
+            return Response({'error': str(exc.message if hasattr(exc, 'message') else exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=True, methods=['get', 'post'], url_path='reactivation-quote')
+    def reactivation_quote(self, request, pk=None):
+        membership = self.get_object()
+        db = _get_db(request)
+        res = MembershipLifecycleService.calculate_reactivation(membership=membership, db_alias=db)
+        return Response(res, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='reactivate')
+    def reactivate(self, request, pk=None):
+        membership = self.get_object()
+        db = _get_db(request)
+        reason = (request.data.get('reason_text') or request.data.get('reason') or 'Admin post-expiry reactivation').strip()
+        try:
+            updated_membership, extension = MembershipLifecycleService.reactivate_membership(
+                membership=membership,
+                reason_text=reason,
+                approved_by_user=request.user,
+                db_alias=db,
+            )
+            return Response({
+                'membership': MembershipSerializer(updated_membership).data,
+                'extension': MembershipExtensionSerializer(extension).data,
+                'message': f"Package reactivated for {extension.days} days to {updated_membership.end_date}. Fee: ₹{extension.total_fee}.",
             }, status=status.HTTP_200_OK)
         except ValidationError as exc:
             return Response({'error': str(exc.message if hasattr(exc, 'message') else exc)}, status=status.HTTP_400_BAD_REQUEST)

@@ -456,6 +456,7 @@ class MembershipExtensionSerializer(serializers.ModelSerializer):
         fields = [
             'id',
             'membership',
+            'kind',
             'days',
             'fee_per_day',
             'activation_fee',
@@ -490,6 +491,10 @@ class MembershipPolicyConfigSerializer(serializers.ModelSerializer):
             'extension_min_days',
             'extension_max_days',
             'extension_requires_remaining_sessions',
+            'charges_tax_inclusive',
+            'reactivation_fee',
+            'reactivation_period_days',
+            'reactivation_window_days',
             'freeze_per_day_fee',
             'freeze_min_days',
             'freeze_max_days',

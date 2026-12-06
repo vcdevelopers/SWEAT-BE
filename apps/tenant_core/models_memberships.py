@@ -737,9 +737,9 @@ class MembershipPolicyConfig(models.Model):
         help_text="Comma-separated days-before-expiry on which to remind members, e.g. '7,3,1'."
     )
     expiry_reminder_wa_template = models.CharField(
-        max_length=120, default='sweat_membership_expiry_reminder', blank=True,
+        max_length=120, default='', blank=True,
         help_text="WhatsApp template reference for the pre-expiry reminder (must be approved with the provider). "
-                  "Leave blank to send the in-app reminder only."
+                  "Blank (default) = send the in-app reminder only; set the approved template name to also send WhatsApp."
     )
 
     # Freeze Settings

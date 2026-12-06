@@ -28,9 +28,10 @@ class Migration(migrations.Migration):
             model_name='membershippolicyconfig',
             name='expiry_reminder_wa_template',
             field=models.CharField(
-                default='sweat_membership_expiry_reminder', max_length=120, blank=True,
+                default='', max_length=120, blank=True,
                 help_text='WhatsApp template reference for the pre-expiry reminder (must be approved with the '
-                          'provider). Leave blank to send the in-app reminder only.',
+                          'provider). Blank (default) = send the in-app reminder only; set the approved template '
+                          'name to also send WhatsApp.',
             ),
         ),
     ]

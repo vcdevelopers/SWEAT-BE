@@ -525,7 +525,7 @@ class MembershipLifecycleService:
                 'reactivation_window_days': 365,
                 'expiry_reminder_enabled': True,
                 'expiry_reminder_days_before': '7,3,1',
-                'expiry_reminder_wa_template': 'sweat_membership_expiry_reminder',
+                'expiry_reminder_wa_template': '',
                 'freeze_per_day_fee': Decimal('25.00'),
                 'freeze_min_days': 3,
                 'freeze_max_days': 60,

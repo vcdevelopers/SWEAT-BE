@@ -158,6 +158,7 @@ from .views_memberships import (
     MembershipExtensionViewSet,
     MembershipPolicyConfigViewSet,
 )
+from .views_pulsecube import PulseCubeViewSet
 from .views_members import MemberViewSet
 from .views_bookings import (
     BookingViewSet,
@@ -230,6 +231,7 @@ router.register(r'membership-change-requests', MembershipChangeRequestViewSet, b
 router.register(r'membership-branch-histories', MembershipBranchHistoryViewSet, basename='membership-branch-history')
 router.register(r'membership-extensions', MembershipExtensionViewSet, basename='membership-extension')
 router.register(r'membership-policy-configs', MembershipPolicyConfigViewSet, basename='membership-policy-config')
+router.register(r'pulsecube-events', PulseCubeViewSet, basename='pulsecube-event')
 
 router.register(r'discount-campaigns', DiscountCampaignViewSet, basename='discount-campaign')
 router.register(r'discount-codes', DiscountCodeViewSet, basename='discount-code')

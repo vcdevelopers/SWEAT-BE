@@ -2782,6 +2782,28 @@ class ExperienceStudioView(APIView):
         }, status=status.HTTP_201_CREATED)
 
 
+def _capture_pulsecube_booking_failure(*, occurrence=None, profile=None, membership=None, reason_code='', message='', db_alias=None):
+    """Best-effort PulseCube capture of a blocked member booking. Never raises into the flow."""
+    try:
+        from .services_pulsecube import PulseCubeService
+        org = None
+        if occurrence is not None:
+            org = getattr(getattr(occurrence, 'branch', None), 'organization', None)
+        if org is None and membership is not None:
+            org = getattr(membership, 'organization', None)
+        if org is None and profile is not None:
+            org = getattr(getattr(profile, 'home_branch', None), 'organization', None)
+        if org is None:
+            return
+        PulseCubeService.capture(
+            organization=org, reason_code=reason_code, message=message,
+            profile=profile, membership=membership, occurrence=occurrence,
+            source='MOBILE_APP', action='BOOK_CLASS', db_alias=db_alias,
+        )
+    except Exception:
+        pass
+
+
 class MobileBookClassView(APIView):
     """
     POST /api/v1/mobile/bookings/book/
@@ -2911,10 +2933,15 @@ class MobileBookClassView(APIView):
                 db_alias=alias,
             )
         except ParqRequiredValidationError as e:
+            _detail = str(e.message if hasattr(e, 'message') else e)
+            _capture_pulsecube_booking_failure(
+                occurrence=occurrence, profile=profile, membership=active_membership,
+                reason_code=getattr(e, 'code', None) or 'PARQ_REQUIRED', message=_detail, db_alias=alias,
+            )
             return Response({
                 'code': e.code,
-                'detail': str(e.message if hasattr(e, 'message') else e),
-                'error': str(e.message if hasattr(e, 'message') else e),
+                'detail': _detail,
+                'error': _detail,
                 'membership_id': str(e.membership.id) if e.membership else None,
                 'form_id': str(e.form.id) if e.form else None,
                 'form_title': e.form.name if e.form else None,
@@ -2934,6 +2961,10 @@ class MobileBookClassView(APIView):
             elif err_code == 'PASSPORT_EXHAUSTED_PURCHASE_ALLOWED' or 'purchase additional passport' in detail.lower():
                 resp['code'] = 'PASSPORT_EXHAUSTED_PURCHASE_ALLOWED'
                 resp['can_purchase_passport'] = True
+            _capture_pulsecube_booking_failure(
+                occurrence=occurrence, profile=profile, membership=active_membership,
+                reason_code=resp['code'], message=detail, db_alias=alias,
+            )
             return Response(resp, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
             return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)

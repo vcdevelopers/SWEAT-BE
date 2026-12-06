@@ -1,0 +1,118 @@
+"""
+PulseCube CRM API — list/filter captured member failures, summary counts for the sidebar badge
+and analytics, and resolve/ignore actions. Admin-gated (core.users).
+"""
+from rest_framework import viewsets, serializers, status
+from rest_framework.decorators import action
+from rest_framework.response import Response
+from rest_framework.pagination import PageNumberPagination
+from django.db.models import Count
+
+from .permissions import RequireActiveTenantAndOrg, TenantRBACPermission
+from .models_govern import PulseCubeEvent
+from .views_memberships import _get_db, _get_org
+
+
+class PulseCubeEventSerializer(serializers.ModelSerializer):
+    resolved_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PulseCubeEvent
+        fields = [
+            'id', 'organization', 'user', 'user_profile_id', 'membership_id',
+            'member_name', 'member_number', 'member_phone',
+            'reason_code', 'category', 'action', 'source', 'message',
+            'suggested_fix', 'context', 'status', 'occurrences_count',
+            'first_seen_at', 'last_seen_at', 'resolved_by_user', 'resolved_by_name',
+            'resolved_at', 'resolution_note', 'created_at', 'updated_at',
+        ]
+        read_only_fields = fields
+
+    def get_resolved_by_name(self, obj):
+        u = obj.resolved_by_user
+        if not u:
+            return None
+        return (f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}").strip() or getattr(u, 'full_name', None) or getattr(u, 'email', None)
+
+
+class PulseCubePagination(PageNumberPagination):
+    page_size = 25
+    page_size_query_param = 'page_size'
+    max_page_size = 200
+    page_query_param = 'page'
+
+
+class PulseCubeViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin view of captured member failures. Read + resolve/ignore."""
+    serializer_class = PulseCubeEventSerializer
+    permission_classes = [RequireActiveTenantAndOrg, TenantRBACPermission]
+    pagination_class = PulseCubePagination
+    required_module = 'core'
+    required_submodule = 'users'
+    required_permission = 'core.users.view'
+    permission_action_map = {
+        'resolve': 'core.users.edit',
+        'ignore': 'core.users.edit',
+        'summary': 'core.users.view',
+    }
+
+    def get_queryset(self):
+        db = _get_db(self.request)
+        org = _get_org(self.request)
+        qs = PulseCubeEvent.objects.using(db).all()
+        if org:
+            qs = qs.filter(organization=org)
+
+        p = self.request.query_params
+        status_param = (p.get('status') or 'OPEN').upper()
+        if status_param not in ('ALL', '*'):
+            qs = qs.filter(status=status_param)
+        if p.get('reason_code'):
+            qs = qs.filter(reason_code=p['reason_code'].upper())
+        if p.get('category'):
+            qs = qs.filter(category=p['category'].upper())
+        search = (p.get('search') or '').strip()
+        if search:
+            from django.db.models import Q
+            qs = qs.filter(
+                Q(member_name__icontains=search)
+                | Q(member_number__icontains=search)
+                | Q(member_phone__icontains=search)
+            )
+        return qs.order_by('-last_seen_at')
+
+    @action(detail=False, methods=['get'], url_path='summary')
+    def summary(self, request):
+        db = _get_db(request)
+        org = _get_org(request)
+        base = PulseCubeEvent.objects.using(db).all()
+        if org:
+            base = base.filter(organization=org)
+        open_qs = base.filter(status='OPEN')
+        by_category = list(open_qs.values('category').annotate(count=Count('id')).order_by('-count'))
+        by_reason = list(open_qs.values('reason_code').annotate(count=Count('id')).order_by('-count'))
+        return Response({
+            'open_count': open_qs.count(),
+            'resolved_count': base.filter(status='RESOLVED').count(),
+            'ignored_count': base.filter(status='IGNORED').count(),
+            'by_category': by_category,
+            'by_reason': by_reason,
+        })
+
+    def _set_status(self, request, pk, new_status):
+        from .services_pulsecube import PulseCubeService
+        db = _get_db(request)
+        event = self.get_queryset().model.objects.using(db).filter(id=pk).first()
+        if not event:
+            return Response({'detail': 'PulseCube event not found.'}, status=status.HTTP_404_NOT_FOUND)
+        note = (request.data.get('note') or request.data.get('resolution_note') or '').strip()
+        PulseCubeService.resolve(event, user=request.user, note=note, status=new_status, db_alias=db)
+        return Response(PulseCubeEventSerializer(event).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='resolve')
+    def resolve(self, request, pk=None):
+        return self._set_status(request, pk, 'RESOLVED')
+
+    @action(detail=True, methods=['post'], url_path='ignore')
+    def ignore(self, request, pk=None):
+        return self._set_status(request, pk, 'IGNORED')

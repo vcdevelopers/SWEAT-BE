@@ -369,3 +369,56 @@ class WhatsAppAutomationPolicy(models.Model):
             defaults=defaults,
         )
         return policy
+
+
+class PulseCubeEvent(models.Model):
+    """
+    PulseCube — captures a member-facing failure (e.g. a blocked class booking) so admin can
+    see WHY a member couldn't act and fix it in one click. One row per member + reason while OPEN
+    (repeat hits increment occurrences_count); resolved when the admin fixes the underlying issue.
+    """
+    STATUS_CHOICES = [
+        ('OPEN', 'Open'),
+        ('RESOLVED', 'Resolved'),
+        ('IGNORED', 'Ignored'),
+    ]
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='pulsecube_events')
+    # Member identity (FK to the member's TenantUser when available; snapshots for list display).
+    user = models.ForeignKey(TenantUser, on_delete=models.SET_NULL, null=True, blank=True, related_name='pulsecube_events')
+    user_profile_id = models.UUIDField(null=True, blank=True, db_index=True)
+    membership_id = models.UUIDField(null=True, blank=True, db_index=True)
+    member_name = models.CharField(max_length=200, blank=True, default='')
+    member_number = models.CharField(max_length=60, blank=True, default='')
+    member_phone = models.CharField(max_length=30, blank=True, default='')
+
+    reason_code = models.CharField(max_length=60, db_index=True)
+    category = models.CharField(max_length=40, db_index=True, default='OTHER')
+    action = models.CharField(max_length=40, default='BOOK_CLASS')
+    source = models.CharField(max_length=30, default='MOBILE_APP')
+    message = models.TextField(blank=True, default='')
+    suggested_fix = models.CharField(max_length=40, blank=True, default='')
+    context = models.JSONField(default=dict, blank=True)
+
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='OPEN', db_index=True)
+    occurrences_count = models.PositiveIntegerField(default=1)
+    first_seen_at = models.DateTimeField(default=timezone.now)
+    last_seen_at = models.DateTimeField(default=timezone.now, db_index=True)
+    resolved_by_user = models.ForeignKey(TenantUser, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    resolution_note = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = 'tenant_core'
+        db_table = 'pulsecube_events'
+        ordering = ['-last_seen_at']
+        indexes = [
+            models.Index(fields=['organization', 'status', '-last_seen_at'], name='idx_pulse_org_status'),
+            models.Index(fields=['reason_code', 'status'], name='idx_pulse_reason_status'),
+            models.Index(fields=['user', 'status'], name='idx_pulse_user_status'),
+        ]
+
+    def __str__(self):
+        return f"PulseCube({self.member_number or self.member_name}: {self.reason_code} [{self.status}])"

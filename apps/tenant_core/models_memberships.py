@@ -727,6 +727,21 @@ class MembershipPolicyConfig(models.Model):
                   "may be reactivated. After this window the package is permanently expired."
     )
 
+    # Pre-expiry Reminder Settings (Universal Package Expiry policy)
+    expiry_reminder_enabled = models.BooleanField(
+        default=True,
+        help_text="Send automated pre-expiry reminders (in-app + best-effort WhatsApp) to members."
+    )
+    expiry_reminder_days_before = models.CharField(
+        max_length=50, default='7,3,1',
+        help_text="Comma-separated days-before-expiry on which to remind members, e.g. '7,3,1'."
+    )
+    expiry_reminder_wa_template = models.CharField(
+        max_length=120, default='sweat_membership_expiry_reminder', blank=True,
+        help_text="WhatsApp template reference for the pre-expiry reminder (must be approved with the provider). "
+                  "Leave blank to send the in-app reminder only."
+    )
+
     # Freeze Settings
     freeze_per_day_fee = models.DecimalField(
         max_digits=12, decimal_places=2, default=Decimal('25.00'),

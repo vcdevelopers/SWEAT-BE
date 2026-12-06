@@ -523,6 +523,9 @@ class MembershipLifecycleService:
                 'reactivation_fee': Decimal('999.00'),
                 'reactivation_period_days': 90,
                 'reactivation_window_days': 365,
+                'expiry_reminder_enabled': True,
+                'expiry_reminder_days_before': '7,3,1',
+                'expiry_reminder_wa_template': 'sweat_membership_expiry_reminder',
                 'freeze_per_day_fee': Decimal('25.00'),
                 'freeze_min_days': 3,
                 'freeze_max_days': 60,
@@ -554,6 +557,111 @@ class MembershipLifecycleService:
             tax = (base * pct / Decimal('100')).quantize(q, rounding=ROUND_HALF_UP)
             total = (base + tax).quantize(q, rounding=ROUND_HALF_UP)
         return base, tax, total
+
+    @classmethod
+    def send_expiry_reminders(cls, organization=None, db_alias=None) -> Dict[str, Any]:
+        """
+        Universal Package Expiry policy — pre-expiry reminders.
+        For each configured lead day (e.g. 7, 3, 1), find ACTIVE memberships expiring exactly
+        that many days from today and nudge the member: always an in-app notification, plus a
+        best-effort WhatsApp message (needs an approved template + outbound comms enabled).
+        Idempotent per membership + day bucket, so re-runs never double-send.
+        """
+        alias = db_alias or get_current_tenant_db_alias() or 'default'
+        from .models_org import Organization
+        from .models_govern import InAppNotification
+        orgs = [organization] if organization else list(
+            Organization.objects.using(alias).filter(status='ACTIVE')
+        )
+        today = timezone.now().date()
+        notifications_created = 0
+        whatsapp_sent = 0
+
+        for org in orgs:
+            if not org:
+                continue
+            config = cls.get_policy_config(org, db_alias=alias)
+            if not getattr(config, 'expiry_reminder_enabled', True):
+                continue
+            try:
+                day_buckets = sorted({
+                    int(x.strip()) for x in str(config.expiry_reminder_days_before or '7,3,1').split(',')
+                    if x.strip() and int(x.strip()) >= 0
+                }, reverse=True)
+            except Exception:
+                day_buckets = [7, 3, 1]
+
+            wa_template = (getattr(config, 'expiry_reminder_wa_template', '') or '').strip()
+            wa_enabled = False
+            try:
+                from .models_govern import WhatsAppAutomationPolicy
+                wa_policy = WhatsAppAutomationPolicy.objects.using(alias).filter(organization=org).first()
+                wa_enabled = bool(wa_policy and wa_policy.whatsapp_enabled and wa_template)
+            except Exception:
+                wa_enabled = False
+
+            for d in day_buckets:
+                target = today + timedelta(days=d)
+                mships = Membership.objects.using(alias).filter(
+                    status='ACTIVE', end_date=target, home_branch__organization=org,
+                ).select_related('user_profile', 'user_profile__user', 'package')
+                for m in mships:
+                    user = getattr(m.user_profile, 'user', None)
+                    if not user:
+                        continue
+                    idem = f"EXPIRY_REMINDER:{m.id}:D{d}"
+                    if InAppNotification.objects.using(alias).filter(idempotency_key=idem).exists():
+                        continue
+                    pkg = m.package.name if m.package else 'Your package'
+                    day_label = f"{d} day" if d == 1 else f"{d} days"
+                    if d == 0:
+                        title = "Your pack expires today"
+                    else:
+                        title = f"Your pack expires in {day_label}"
+                    message = (
+                        f"{pkg} expires on {m.end_date.strftime('%d %b %Y')}. "
+                        f"Extend it at ₹{config.extension_per_day_fee}/day (inclusive of taxes) "
+                        f"to keep using your remaining sessions."
+                    )
+                    try:
+                        InAppNotification.objects.using(alias).create(
+                            organization=org,
+                            user=user,
+                            notification_type='MEMBERSHIP_EXPIRY_REMINDER',
+                            title=title,
+                            message=message,
+                            deep_link=f"/memberships?membership={m.id}",
+                            data={'membership_id': str(m.id), 'days_left': d, 'end_date': m.end_date.isoformat()},
+                            idempotency_key=idem,
+                        )
+                        notifications_created += 1
+                    except Exception as notif_err:
+                        logger.warning("Expiry reminder in-app notif failed for membership %s: %s", m.id, notif_err)
+                        continue
+
+                    if wa_enabled:
+                        recipient = (getattr(user, 'phone', None) or getattr(m.user_profile, 'phone', None) or '').strip()
+                        if recipient:
+                            try:
+                                from .communication.service import CommunicationService
+                                name = (getattr(user, 'first_name', None) or getattr(m.user_profile, 'first_name_snapshot', None) or 'there')
+                                CommunicationService.send_communication(
+                                    organization=org,
+                                    channel='WHATSAPP',
+                                    recipient=recipient,
+                                    template_reference=wa_template,
+                                    subject='Membership expiring soon',
+                                    body=message,
+                                    context_data=[name, str(d), pkg],
+                                    purpose='TRANSACTIONAL',
+                                    idempotency_key=f"{idem}:WA",
+                                    trigger_type='MEMBERSHIP_EXPIRY_REMINDER',
+                                )
+                                whatsapp_sent += 1
+                            except Exception as wa_err:
+                                logger.debug("Expiry reminder WhatsApp skipped for membership %s: %s", m.id, wa_err)
+
+        return {'notifications_created': notifications_created, 'whatsapp_sent': whatsapp_sent}
 
     @classmethod
     def check_remaining_sessions(

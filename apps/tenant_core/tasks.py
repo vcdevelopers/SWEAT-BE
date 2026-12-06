@@ -893,3 +893,48 @@ def expire_overdue_memberships_periodic_task(self, tenant_id: str = None, max_sc
         'tenants_processed': len(tenant_ids),
         'results': total_results,
     }
+
+
+@shared_task(
+    bind=True,
+    name='apps.tenant_core.tasks.send_membership_expiry_reminders_periodic_task',
+    max_retries=2,
+    acks_late=True,
+)
+def send_membership_expiry_reminders_periodic_task(self, tenant_id: str = None, **kwargs) -> dict:
+    """
+    Daily task (Universal Package Expiry policy): nudge members whose packages expire soon,
+    on the lead days configured per tenant (MembershipPolicyConfig.expiry_reminder_days_before).
+    In-app notification always; WhatsApp best-effort. Idempotent per membership + day bucket.
+    """
+    from .services_memberships import MembershipLifecycleService
+
+    if tenant_id:
+        tenant_ids = [tenant_id]
+    else:
+        try:
+            from apps.master.models import TenantDataSource
+            tenant_ids = list(
+                TenantDataSource.objects.using('default')
+                .filter(status='ACTIVE')
+                .values_list('tenant_id', flat=True)
+            )
+        except Exception:
+            tenant_ids = []
+
+    total_results = []
+    for tid in tenant_ids:
+        try:
+            with tenant_database_context(tid) as db_alias:
+                res = MembershipLifecycleService.send_expiry_reminders(db_alias=db_alias)
+                if res.get('notifications_created') or res.get('whatsapp_sent'):
+                    logger.info("Membership expiry reminders tenant=%s: %s", tid, res)
+                total_results.append({'tenant_id': str(tid), 'results': res})
+        except Exception as exc:
+            logger.error("send_membership_expiry_reminders_periodic_task error for tenant %s: %s", tid, exc, exc_info=True)
+
+    return {
+        'status': 'COMPLETED',
+        'tenants_processed': len(tenant_ids),
+        'results': total_results,
+    }

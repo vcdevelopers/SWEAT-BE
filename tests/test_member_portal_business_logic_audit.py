@@ -631,6 +631,35 @@ class MemberPortalBusinessLogicAuditTests(TestCase):
     # -------------------------------------------------------------------------
     # ISSUE 5: PAST & IN-PROGRESS OCCURRENCES BOOKING DISALLOWANCE
     # -------------------------------------------------------------------------
+    def test_active_membership_heals_stale_expired_profile_before_booking(self):
+        """An active, unexpired membership restores a stale EXPIRED profile."""
+        from apps.tenant_core.services_bookings import BookingWaitlistAttendanceService
+
+        self.member_profile.member_status = 'EXPIRED'
+        self.member_profile.save(using=DB, update_fields=['member_status', 'updated_at'])
+
+        now = timezone.now()
+        occurrence = ClassOccurrence.objects.using(DB).create(
+            branch=self.branch_andheri,
+            class_template=self.tpl_stretch,
+            occurrence_date=(now + timedelta(days=1)).date(),
+            start_at=now + timedelta(days=1),
+            end_at=now + timedelta(days=1, minutes=50),
+            status='OPEN',
+            capacity=10,
+        )
+
+        booking = BookingWaitlistAttendanceService.create_booking(
+            user_profile=self.member_profile,
+            occurrence=occurrence,
+            membership=self.membership,
+            db_alias=DB,
+        )
+
+        self.member_profile.refresh_from_db(using=DB)
+        self.assertEqual(booking.status, 'CONFIRMED')
+        self.assertEqual(self.member_profile.member_status, 'ACTIVE')
+
     def test_past_and_in_progress_classes_cannot_be_booked(self):
         """Past and in-progress occurrences must be unbookable on schedule and rejected on booking."""
         from apps.tenant_core.services_bookings import BookingWaitlistAttendanceService

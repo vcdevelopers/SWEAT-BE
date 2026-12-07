@@ -1357,6 +1357,19 @@ class BookingWaitlistAttendanceService:
         alias = db_alias or get_current_tenant_db_alias() or 'default'
         with transaction.atomic(using=alias):
             # 1. Validate Member profile and account active
+            today = timezone.now().date()
+            live_membership = (
+                membership
+                if membership and membership.status == 'ACTIVE' and membership.end_date >= today
+                else Membership.objects.using(alias).filter(
+                    user_profile=user_profile,
+                    status='ACTIVE',
+                    end_date__gte=today,
+                ).order_by('-end_date').first()
+            )
+            if live_membership and user_profile.member_status != 'ACTIVE':
+                user_profile.member_status = 'ACTIVE'
+                user_profile.save(using=alias, update_fields=['member_status', 'updated_at'])
             if user_profile.member_status != 'ACTIVE':
                 raise ValidationError("Member profile is not active.")
             if user_profile.user and user_profile.user.status != 'ACTIVE':

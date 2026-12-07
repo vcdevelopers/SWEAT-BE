@@ -744,7 +744,7 @@ class MembershipPolicyConfig(models.Model):
 
     # Freeze Settings
     freeze_per_day_fee = models.DecimalField(
-        max_digits=12, decimal_places=2, default=Decimal('25.00'),
+        max_digits=12, decimal_places=2, default=Decimal('50.00'),
         help_text="Per-day freeze fee charged during membership lockout"
     )
     freeze_min_days = models.IntegerField(
@@ -758,6 +758,16 @@ class MembershipPolicyConfig(models.Model):
     freeze_max_count_per_cycle = models.IntegerField(
         default=3,
         help_text="Maximum number of freezes permitted across package lifetime"
+    )
+
+    # Passport (cross-branch session) Top-up Settings
+    passport_enabled = models.BooleanField(
+        default=True,
+        help_text="Allow members to purchase additional passport (cross-branch) sessions"
+    )
+    passport_per_session_fee = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal('99.00'),
+        help_text="Per-session fee for a passport (cross-branch) top-up. A package may override this via its cross-branch entitlement extra_unit_price."
     )
 
     # Upgrade Window Settings

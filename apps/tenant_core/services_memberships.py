@@ -526,10 +526,12 @@ class MembershipLifecycleService:
                 'expiry_reminder_enabled': True,
                 'expiry_reminder_days_before': '7,3,1',
                 'expiry_reminder_wa_template': '',
-                'freeze_per_day_fee': Decimal('25.00'),
+                'freeze_per_day_fee': Decimal('50.00'),
                 'freeze_min_days': 3,
                 'freeze_max_days': 60,
                 'freeze_max_count_per_cycle': 3,
+                'passport_enabled': True,
+                'passport_per_session_fee': Decimal('99.00'),
                 'upgrade_allowed_window_days': 15,
             }
         )

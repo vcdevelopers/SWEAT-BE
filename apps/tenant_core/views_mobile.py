@@ -6257,7 +6257,34 @@ class MobileMembershipActionsView(APIView):
         freeze_max_days = int(frz_cfg.get('max_days') if frz_cfg.get('max_days') is not None else (pol_cfg.freeze_max_days or 60))
         freeze_max_cycles = int(frz_cfg.get('max_freezes_per_cycle') if frz_cfg.get('max_freezes_per_cycle') is not None else (getattr(pol_cfg, 'freeze_max_count_per_cycle', 3) or 3))
         freeze_fee_fixed = float(frz_cfg.get('fee_fixed', 0.0))
-        freeze_fee_per_day = float(frz_cfg.get('fee_per_day', float(pol_cfg.freeze_per_day_fee or 25.0)))
+        freeze_fee_per_day = float(frz_cfg.get('fee_per_day', float(pol_cfg.freeze_per_day_fee or 50.0)))
+
+        # Passport (cross-branch) top-up policy. Fee precedence mirrors freeze:
+        #   package cross-branch extra_unit_price  (most specific)
+        #   > membership_config.passport_config.cost_per_session  (CRM admin knob, shared with CRM)
+        #   > MembershipPolicyConfig.passport_per_session_fee     (policy default)
+        #   > 99. Keeps the mobile quote equal to the CRM-configured price.
+        psp_cfg = cfg.get('passport_config', {}) or {}
+        passport_enabled = bool(psp_cfg.get('is_enabled', getattr(pol_cfg, 'passport_enabled', True)))
+        _psp_cost = psp_cfg.get('cost_per_session')
+        if _psp_cost not in (None, ''):
+            passport_fee_per_session = float(_psp_cost)
+        else:
+            passport_fee_per_session = float(getattr(pol_cfg, 'passport_per_session_fee', None) or 99.0)
+        if active_m and getattr(active_m, 'package_version', None):
+            _ppdef = active_m.package_version.entitlement_definitions.using(alias).filter(
+                entitlement_type__in=['CROSS_BRANCH_SESSION', 'CROSS_BRANCH']
+            ).first()
+            if _ppdef and getattr(_ppdef, 'extra_unit_price', None) and _ppdef.extra_unit_price > 0:
+                passport_fee_per_session = float(_ppdef.extra_unit_price)
+        passport_options = {
+            'enabled': passport_enabled,
+            'fee_per_session': passport_fee_per_session,
+            'tax_pct': 0.0,
+            'currency': 'INR',
+            'requires_approval': False,
+            'policy_note': 'Passport sessions let you book classes at branches outside your home branch. Using one also consumes a home session.',
+        }
 
         # Check existing PAR-Q
         prior_parq = IntakeSubmission.objects.using(alias).filter(user_profile=profile, status='COMPLETED').order_by('-submitted_at').first()
@@ -6298,6 +6325,7 @@ class MobileMembershipActionsView(APIView):
                     'requires_approval': False,
                     'policy_note': 'Freezes pause your membership and extend validity by the frozen period.',
                 },
+                'passport_options': passport_options,
                 'active_freeze': None,
                 'parq_info': parq_info,
                 'razorpay_key_id': razorpay_key_id,
@@ -6597,6 +6625,7 @@ class MobileMembershipActionsView(APIView):
                 'requires_approval': False,
                 'policy_note': 'Freezing pauses your membership status and shifts your expiry date automatically.',
             },
+            'passport_options': passport_options,
             'active_freeze': active_freeze_data,
             'parq_info': parq_info,
             'razorpay_key_id': razorpay_key_id,
@@ -8032,9 +8061,33 @@ class MobilePassportTopupView(APIView):
                 'code': 'NO_HOME_SESSIONS_REMAINING'
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        # 3. Determine price per passport session
+        # 3. Determine price per passport session. Fee precedence mirrors the actions endpoint
+        # and the CRM so the member app, the CRM "Buy Passport" modal and the Configuration
+        # screen all charge the same amount:
+        #   package cross-branch extra_unit_price  (most specific)
+        #   > membership_config.passport_config.cost_per_session  (CRM admin knob)
+        #   > MembershipPolicyConfig.passport_per_session_fee     (policy default)
+        #   > 99.
         from decimal import Decimal
-        unit_price = Decimal('500.00')
+        from .services_memberships import MembershipLifecycleService
+        from .models_govern import OrganizationSettings
+        _org = getattr(active_mem, 'organization', None)
+        _pol_cfg = MembershipLifecycleService.get_policy_config(_org, db_alias=alias)
+        _os_obj = None
+        if _org:
+            _os_obj = OrganizationSettings.objects.using(alias).filter(organization=_org).first()
+        _psp_cfg = (getattr(_os_obj, 'membership_config', {}) or {}).get('passport_config', {}) or {}
+        _psp_enabled = bool(_psp_cfg.get('is_enabled', getattr(_pol_cfg, 'passport_enabled', True)))
+        if not _psp_enabled:
+            return Response({
+                'error': 'Passport top-up is not available for your membership.',
+                'code': 'PASSPORT_DISABLED'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        _psp_cost = _psp_cfg.get('cost_per_session')
+        if _psp_cost not in (None, ''):
+            unit_price = Decimal(str(_psp_cost))
+        else:
+            unit_price = Decimal(str(getattr(_pol_cfg, 'passport_per_session_fee', None) or '99.00'))
         if active_mem.package_version:
             pdef = active_mem.package_version.entitlement_definitions.using(alias).filter(
                 entitlement_type__in=['CROSS_BRANCH_SESSION', 'CROSS_BRANCH']

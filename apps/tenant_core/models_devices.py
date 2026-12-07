@@ -202,3 +202,67 @@ class TimeWatchPunch(models.Model):
 
     def __str__(self) -> str:
         return f'TWPunch {self.tw_user_id}@{self.device_serial} {self.punch_time:%Y-%m-%d %H:%M} ({self.direction})'
+
+
+class TimeWatchRegistration(models.Model):
+    """
+    Ledger of per-booking QR credentials pushed onto TimeWatch turnstiles (registration half).
+
+    One row per (booking, device): records the device UserID we assigned the member, the QR
+    Card we registered, the device-side access window, and the push/remove lifecycle. The
+    assigned `tw_user_id` is stable per member (reused across their bookings) and is the key
+    the punch poller uses to attribute a scan back to a member. We never trust member_number
+    for this — the mapping lives here.
+    """
+    STATUS_CHOICES = [
+        ('PENDING', 'Pending'),
+        ('PUSHED', 'Pushed'),
+        ('REMOVED', 'Removed'),
+        ('FAILED', 'Failed'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+
+    user_profile = models.ForeignKey(
+        'tenant_core.UserProfile', on_delete=models.CASCADE, related_name='timewatch_registrations',
+    )
+    booking = models.ForeignKey(
+        'tenant_core.Booking', on_delete=models.CASCADE, null=True, blank=True,
+        related_name='timewatch_registrations',
+    )
+    trial_booking = models.ForeignKey(
+        'tenant_core.TrialBooking', on_delete=models.CASCADE, null=True, blank=True,
+        related_name='timewatch_registrations',
+    )
+    branch = models.ForeignKey(Branch, on_delete=models.PROTECT, related_name='timewatch_registrations')
+    device = models.ForeignKey(TurnstileDevice, on_delete=models.CASCADE, related_name='timewatch_registrations')
+
+    tw_user_id = models.CharField(max_length=64, db_index=True, help_text='Device UserID we assigned this member.')
+    card = models.CharField(max_length=128, blank=True, default='', help_text='QR token registered as the device Card.')
+    access_from = models.DateTimeField(null=True, blank=True)
+    access_to = models.DateTimeField(null=True, blank=True)
+
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default='PENDING', db_index=True)
+    last_error = models.TextField(blank=True, default='')
+    pushed_at = models.DateTimeField(null=True, blank=True)
+    removed_at = models.DateTimeField(null=True, blank=True)
+
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = 'tenant_core'
+        db_table = 'timewatch_registrations'
+        ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(fields=['booking', 'device'], name='uniq_twreg_booking_device'),
+            models.UniqueConstraint(fields=['trial_booking', 'device'], name='uniq_twreg_trial_device'),
+        ]
+        indexes = [
+            models.Index(fields=['status', 'access_to']),
+            models.Index(fields=['user_profile', 'status']),
+        ]
+
+    def __str__(self) -> str:
+        subj = self.booking_id or self.trial_booking_id or self.user_profile_id
+        return f'TWReg user={self.tw_user_id} dev={self.device_id} [{self.status}] ({subj})'

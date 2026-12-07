@@ -42,6 +42,11 @@ EDGE_SERVICE_API_KEY = os.getenv('EDGE_SERVICE_API_KEY', '')
 # only be set in the environment — never commit it. Base URL defaults to the live gateway.
 TIMEWATCH_API_BASE_URL = os.getenv('TIMEWATCH_API_BASE_URL', 'http://156.238.99.79:9600/TimeWatchAPI/')
 TIMEWATCH_API_KEY = os.getenv('TIMEWATCH_API_KEY', '')
+# Master switch for the registration half (AddUser/DeleteUser writes to live turnstiles).
+# OFF by default — must be explicitly enabled per environment after the one-member test.
+TIMEWATCH_REGISTRATION_ENABLED = os.getenv('TIMEWATCH_REGISTRATION_ENABLED', 'false').lower() in ('true', '1', 't', 'yes')
+# Device UserIDs we assign start above the legacy iDMS small-int range to avoid collisions.
+TIMEWATCH_USER_ID_BASE = int(os.getenv('TIMEWATCH_USER_ID_BASE', '100001'))
 
 if not DEBUG:
     # Production security defaults (enforced when DEBUG is False)

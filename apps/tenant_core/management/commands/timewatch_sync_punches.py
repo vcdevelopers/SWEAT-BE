@@ -40,13 +40,20 @@ def _parse_punch_time(s):
 
 
 def _resolve_member(alias, tw_user_id):
-    """Map a device UserID to a SWEAT UserProfile.
+    """Map a device UserID to a SWEAT UserProfile via the registration ledger.
 
-    Attribution is only reliable for members we registered via AddUser (UserID == our id).
-    No such mapping exists yet for the legacy face-enrolled population, so this returns None
-    for them. This is the single hook the registration half will extend.
+    Attribution works for members we registered via AddUser (we assigned the UserID and
+    recorded it in TimeWatchRegistration). Legacy face-enrolled users (iDMS small-int ids we
+    never assigned) have no ledger row and stay unmatched.
     """
-    return None
+    from apps.tenant_core.models_devices import TimeWatchRegistration
+    reg = (TimeWatchRegistration.objects.using(alias)
+           .filter(tw_user_id=str(tw_user_id))
+           .exclude(user_profile__isnull=True)
+           .order_by('-created_at')
+           .select_related('user_profile')
+           .first())
+    return reg.user_profile if reg else None
 
 
 class Command(BaseCommand):

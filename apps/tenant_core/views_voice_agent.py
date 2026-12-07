@@ -1875,6 +1875,7 @@ class VoiceAgentCancelTrialView(View):
                     trial=trial,
                     reason=reason_param,
                     db_alias=alias,
+                    allow_override=True,
                 )
 
                 LeadActivity.objects.using(alias).create(
@@ -2826,6 +2827,7 @@ class VoiceAgentCallOutcomeView(View):
                             trial=active_trial,
                             reason=f"Cancelled via AI Voice Call outcome ({disposition})",
                             db_alias=alias,
+                            allow_override=True,
                         )
                         LeadActivity.objects.using(alias).create(
                             lead=lead,

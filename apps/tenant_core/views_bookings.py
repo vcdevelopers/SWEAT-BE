@@ -723,8 +723,9 @@ class BookingViewSet(viewsets.ModelViewSet):
                 if permitted_branches is not None and str(trial.branch_id) not in permitted_branches:
                     return Response({'detail': 'User lacks permission to modify bookings for this branch.'}, status=status.HTTP_403_FORBIDDEN)
                 reason = request.data.get('reason_text') or request.data.get('reason_code') or 'Cancelled from Operations'
+                _trial_cancel_override = bool(request.data.get('override', False))
                 try:
-                    cancelled = CRMLeadService.cancel_trial(trial=trial, reason=reason, actor_user=request.user, db_alias=alias)
+                    cancelled = CRMLeadService.cancel_trial(trial=trial, reason=reason, actor_user=request.user, db_alias=alias, allow_override=_trial_cancel_override)
                     return Response({'status': cancelled.status, 'detail': 'Trial booking cancelled successfully.'}, status=status.HTTP_200_OK)
                 except ValidationError as e:
                     return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)

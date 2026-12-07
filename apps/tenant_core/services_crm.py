@@ -2817,11 +2817,30 @@ class CRMLeadService:
         reason: Optional[str] = None,
         actor_user: Optional[TenantUser] = None,
         db_alias: Optional[str] = None,
+        allow_override: bool = False,
     ) -> TrialBooking:
         alias = db_alias or get_tenant_db_alias() or 'default'
         with transaction.atomic(using=alias):
             if trial.status in ['ATTENDED', 'CANCELLED', 'RESCHEDULED']:
                 raise ValidationError(f"Cannot cancel trial in '{trial.status}' status.")
+
+            # Guest/trial free-cancellation cutoff: a trial may only be cancelled up to
+            # guest_cancellation_cutoff_hours (studio policy = 2h) before class start.
+            # Staff/internal callers (reschedule, voice agent, ops) pass allow_override=True.
+            if not allow_override and trial.scheduled_start:
+                try:
+                    from .services_booking_policy import BookingPolicyService
+                    _pol = BookingPolicyService.get_effective_policy(
+                        trial.lead.organization, branch=trial.branch, db_alias=alias,
+                    )
+                    _cutoff_h = _pol.get('guest_cancellation_cutoff_hours', 2)
+                except Exception:
+                    _cutoff_h = 2
+                _mins_to_start = (trial.scheduled_start - timezone.now()).total_seconds() / 60.0
+                if _mins_to_start < _cutoff_h * 60:
+                    raise ValidationError(
+                        f"Trials can only be cancelled at least {_cutoff_h} hours before the class starts."
+                    )
 
             old_status = trial.status
             trial.status = 'CANCELLED'
@@ -3354,7 +3373,7 @@ class CRMLeadService:
         elif new_status == 'NO_SHOW':
             return cls.mark_trial_no_show(trial, notes=reason_code, actor_user=actor_user, db_alias=alias)
         elif new_status == 'CANCELLED':
-            return cls.cancel_trial(trial, reason=reason_code, actor_user=actor_user, db_alias=alias)
+            return cls.cancel_trial(trial, reason=reason_code, actor_user=actor_user, db_alias=alias, allow_override=True)
 
         with transaction.atomic(using=alias):
             old_status = trial.status

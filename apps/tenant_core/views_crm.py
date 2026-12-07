@@ -3292,12 +3292,14 @@ class TrialBookingViewSet(viewsets.ModelViewSet):
         if trial.status == 'ATTENDED':
             return Response({'error': 'Cannot cancel an already attended trial.'}, status=status.HTTP_400_BAD_REQUEST)
         reason = request.data.get('cancellation_reason') or request.data.get('reason') or request.data.get('notes')
+        _cancel_override = bool(request.data.get('override', False))
         try:
             cancelled_trial = CRMLeadService.cancel_trial(
                 trial=trial,
                 reason=reason,
                 actor_user=request.user,
                 db_alias=_get_db(request),
+                allow_override=_cancel_override,
             )
             return Response(TrialBookingSerializer(cancelled_trial).data)
         except (ValueError, ValidationError) as exc:

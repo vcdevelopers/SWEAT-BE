@@ -48,6 +48,14 @@ TIMEWATCH_REGISTRATION_ENABLED = os.getenv('TIMEWATCH_REGISTRATION_ENABLED', 'fa
 # Device UserIDs we assign start above the legacy iDMS small-int range to avoid collisions.
 TIMEWATCH_USER_ID_BASE = int(os.getenv('TIMEWATCH_USER_ID_BASE', '100001'))
 
+# --- Partial-payment membership access ---------------------------------------------------
+# When ON (default), a membership activated against a not-fully-paid order is activated with a
+# flat entitlement cap: the member can use up to PARTIAL_PAYMENT_ENTITLEMENT_CAP sessions/credits
+# immediately, and the full package allocation is restored automatically once the balance is paid.
+# When OFF, membership activation blocks until the order is fully paid (legacy policy behaviour).
+PARTIAL_PAYMENT_ACCESS_ENABLED = os.getenv('PARTIAL_PAYMENT_ACCESS_ENABLED', 'true').lower() in ('true', '1', 't', 'yes')
+PARTIAL_PAYMENT_ENTITLEMENT_CAP = int(os.getenv('PARTIAL_PAYMENT_ENTITLEMENT_CAP', '12'))
+
 if not DEBUG:
     # Production security defaults (enforced when DEBUG is False)
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')

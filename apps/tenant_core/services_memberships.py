@@ -59,9 +59,14 @@ class MembershipLifecycleService:
         start_date: Optional[date] = None,
         db_alias: Optional[str] = None,
         created_by_user: Optional[TenantUser] = None,
+        entitlement_cap: Optional[int] = None,
     ) -> Membership:
         """
         Activates a new membership, creates immutable contract snapshot, and initializes entitlements.
+
+        entitlement_cap: when set (partial-payment activation), each finite entitlement is capped to
+        this many units (and an otherwise-unlimited entitlement becomes finite at the cap). Full
+        allocation is restored later by uncap_entitlements_full() once the order is fully paid.
         """
         alias = db_alias or get_current_tenant_db_alias() or 'default'
         with transaction.atomic(using=alias):
@@ -197,29 +202,46 @@ class MembershipLifecycleService:
             now_dt = timezone.now()
             end_dt = timezone.make_aware(datetime.combine(end, datetime.max.time()))
 
+            _cap = Decimal(str(entitlement_cap)) if entitlement_cap is not None else None
             for ed in entitlements_def_qs:
+                # Partial-payment activation: cap each finite entitlement to `_cap`, and
+                # turn an otherwise-unlimited entitlement into a finite one at the cap.
+                _ent_is_unlimited = ed.is_unlimited
+                _ent_allocated = ed.allocated_units
+                if _cap is not None:
+                    if _ent_is_unlimited:
+                        _ent_is_unlimited = False
+                        _ent_allocated = _cap
+                    elif _ent_allocated is not None:
+                        _ent_allocated = min(_ent_allocated, _cap)
                 ent = MembershipEntitlement.objects.using(alias).create(
                     membership=membership,
                     source_definition=ed,
                     entitlement_type=ed.entitlement_type,
                     reference_type=ed.reference_type,
                     reference_id=ed.reference_id,
-                    allocated_units=ed.allocated_units,
+                    allocated_units=_ent_allocated,
                     consumed_units=Decimal('0.00'),
-                    is_unlimited=ed.is_unlimited,
+                    is_unlimited=_ent_is_unlimited,
                     valid_from=now_dt,
                     valid_until=end_dt,
                     status='ACTIVE',
                 )
 
                 # Record ledger row
-                alloc_units = ed.allocated_units if not ed.is_unlimited else Decimal('999999.00')
+                alloc_units = _ent_allocated if not _ent_is_unlimited else Decimal('999999.00')
+                _reason_code = 'INITIAL_PURCHASE_CAPPED' if _cap is not None else 'INITIAL_PURCHASE'
+                _reason_text = (
+                    f"Partial-payment allocation (capped at {_cap}) from contract {contract_snapshot.id}"
+                    if _cap is not None
+                    else f"Initial allocation from contract {contract_snapshot.id}"
+                )
                 MembershipEntitlementLedger.objects.using(alias).create(
                     membership_entitlement=ent,
                     transaction_type='ALLOCATION',
                     units=alloc_units,
-                    reason_code='INITIAL_PURCHASE',
-                    reason_text=f"Initial allocation from contract {contract_snapshot.id}",
+                    reason_code=_reason_code,
+                    reason_text=_reason_text,
                     balance_after=alloc_units,
                     created_by_user=created_by_user,
                 )
@@ -296,6 +318,65 @@ class MembershipLifecycleService:
                     order.user_profile.user.save(using=alias, update_fields=['home_branch', 'updated_at'])
 
             return membership
+
+    @classmethod
+    def uncap_entitlements_full(
+        cls,
+        membership: Membership,
+        db_alias: Optional[str] = None,
+        actor_user: Optional[TenantUser] = None,
+    ) -> Membership:
+        """Restore a partial-payment (capped) membership to its full package allocation.
+
+        Called once the order is fully paid. For each entitlement whose source
+        definition allows more than the capped amount, raise ``allocated_units`` back
+        to the definition value (and re-flag unlimited entitlements as unlimited).
+        No-op for entitlements that are already at/above their definition.
+        """
+        alias = db_alias or getattr(membership, '_state', None) and membership._state.db or 'default'
+        now_dt = timezone.now()
+        with transaction.atomic(using=alias):
+            ents = (
+                MembershipEntitlement.objects.using(alias)
+                .select_for_update()
+                .filter(membership=membership)
+                .select_related('source_definition')
+            )
+            for ent in ents:
+                sd = ent.source_definition
+                if sd is None:
+                    continue
+                if sd.is_unlimited:
+                    if not ent.is_unlimited:
+                        ent.is_unlimited = True
+                        ent.save(using=alias, update_fields=['is_unlimited', 'updated_at'])
+                        MembershipEntitlementLedger.objects.using(alias).create(
+                            membership_entitlement=ent,
+                            transaction_type='ADJUSTMENT',
+                            units=Decimal('999999.00'),
+                            reason_code='PARTIAL_PAYMENT_UNCAPPED',
+                            reason_text='Full payment received: unlimited access restored',
+                            balance_after=Decimal('999999.00'),
+                            created_by_user=actor_user,
+                        )
+                    continue
+                full_alloc = sd.allocated_units
+                if full_alloc is None:
+                    continue
+                current_alloc = ent.allocated_units or Decimal('0.00')
+                if current_alloc < full_alloc:
+                    delta = full_alloc - current_alloc
+                    cls.adjust_entitlement(
+                        membership=membership,
+                        entitlement_id=str(ent.id),
+                        entitlement_type=ent.entitlement_type,
+                        units_delta=delta,
+                        reason_code='PARTIAL_PAYMENT_UNCAPPED',
+                        reason_text='Full payment received: full allocation restored',
+                        actor_user=actor_user,
+                        db_alias=alias,
+                    )
+        return membership
 
     @classmethod
     def _active_session_balance(cls, membership: Membership, alias: str):

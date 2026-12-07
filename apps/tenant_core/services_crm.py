@@ -5260,17 +5260,30 @@ class LeadConversionService:
                 total_amount, total_paid, outstanding, success_count = PaymentPolicyService.calculate_order_balance(order, db_alias=alias)
                 should_activate = PaymentPolicyService.should_activate_membership(order, total_paid, policy=policy, db_alias=alias)
 
-                if not should_activate:
-                    return {
-                        'status': 'PARTIAL_PAYMENT_RECORDED',
-                        'order_id': str(order.id),
-                        'order_number': order.order_number,
-                        'order_status': order.status,
-                        'total_paid': str(total_paid),
-                        'outstanding_balance': str(outstanding),
-                        'membership_activated': False,
-                        'message': 'Partial payment recorded. Remaining balance required for membership activation.',
-                    }
+                # Flat partial-payment access: when the order is not yet fully paid we still
+                # activate the membership, but every entitlement is CAPPED to a flat number of
+                # sessions/credits (default 12) so the member can start using the package
+                # immediately. The cap is lifted back to the full package allocation once the
+                # balance is cleared (see CommerceService.record_payment -> uncap_entitlements_full).
+                # Disable via PARTIAL_PAYMENT_ACCESS_ENABLED=false to restore block-until-paid.
+                from django.conf import settings as _dj_settings
+                _is_full_payment = total_paid >= total_amount
+                _pp_enabled = getattr(_dj_settings, 'PARTIAL_PAYMENT_ACCESS_ENABLED', True)
+                _entitlement_cap = None
+                if not _is_full_payment:
+                    if _pp_enabled:
+                        _entitlement_cap = int(getattr(_dj_settings, 'PARTIAL_PAYMENT_ENTITLEMENT_CAP', 12))
+                    elif not should_activate:
+                        return {
+                            'status': 'PARTIAL_PAYMENT_RECORDED',
+                            'order_id': str(order.id),
+                            'order_number': order.order_number,
+                            'order_status': order.status,
+                            'total_paid': str(total_paid),
+                            'outstanding_balance': str(outstanding),
+                            'membership_activated': False,
+                            'message': 'Partial payment recorded. Remaining balance required for membership activation.',
+                        }
 
                 # Activate membership
                 if isinstance(start_date, str) and start_date:
@@ -5287,6 +5300,7 @@ class LeadConversionService:
                     start_date=start,
                     db_alias=alias,
                     created_by_user=actor_user,
+                    entitlement_cap=_entitlement_cap,
                 )
                 if payment_provider == 'CASH':
                     membership.legacy_reference = 'CASH_VERIFIED'

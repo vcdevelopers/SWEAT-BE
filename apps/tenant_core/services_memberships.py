@@ -2038,17 +2038,14 @@ class MembershipLifecycleService:
                 ).first()
 
             if not ent and entitlement_type:
-                # Fallback for UI aliases: e.g. 'HOME_BRANCH_SESSION' -> 'CLASS_SESSION' or any active home pool
+                # Fallback for UI aliases: e.g. 'HOME_BRANCH_SESSION' -> 'CLASS_SESSION',
+                # 'CROSS_BRANCH_SESSION' -> 'CROSS_BRANCH'. Cross/passport MUST be resolved BEFORE the
+                # home/session catch-all: a passport alias contains "session", so if home is checked
+                # first it wrongly resolves to the home CLASS_SESSION pool (adjusting passport would
+                # then add/deduct home sessions). The home branch also excludes cross/passport pools.
                 et_lower = (entitlement_type or '').lower()
                 candidate_qs = MembershipEntitlement.objects.using(alias).select_for_update().filter(membership=membership)
-                if 'home' in et_lower or 'session' in et_lower or 'class' in et_lower:
-                    ent = candidate_qs.filter(
-                        Q(entitlement_type__icontains='class') |
-                        Q(entitlement_type__icontains='home') |
-                        Q(entitlement_type__icontains='session') |
-                        Q(entitlement_type__iexact='CLASS_SESSION')
-                    ).first()
-                elif 'cross' in et_lower or 'passport' in et_lower:
+                if 'cross' in et_lower or 'passport' in et_lower:
                     ent = candidate_qs.filter(
                         Q(entitlement_type__icontains='cross') |
                         Q(entitlement_type__icontains='passport')
@@ -2060,6 +2057,15 @@ class MembershipLifecycleService:
                     ).first()
                 elif 'assess' in et_lower:
                     ent = candidate_qs.filter(entitlement_type__icontains='assess').first()
+                elif 'home' in et_lower or 'session' in et_lower or 'class' in et_lower:
+                    ent = candidate_qs.filter(
+                        Q(entitlement_type__icontains='class') |
+                        Q(entitlement_type__icontains='home') |
+                        Q(entitlement_type__icontains='session') |
+                        Q(entitlement_type__iexact='CLASS_SESSION')
+                    ).exclude(
+                        Q(entitlement_type__icontains='cross') | Q(entitlement_type__icontains='passport')
+                    ).first()
 
             if not ent:
                 now_dt = timezone.now()

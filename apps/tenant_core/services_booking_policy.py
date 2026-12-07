@@ -45,6 +45,9 @@ DEFAULT_BOOKING_POLICY: Dict[str, Any] = {
 
     # 3. Cutoffs
     'cancellation_cutoff_hours': 2,
+    # Shorter free-cancellation window for guest-pass / trial bookings (members use
+    # cancellation_cutoff_hours). Studio policy: members 12h, guests/trials 2h.
+    'guest_cancellation_cutoff_hours': 2,
     'rescheduling_cutoff_hours': 2,
     'max_reschedules_per_booking': 2,
     'reschedule_credit_diff_mode': 'ADJUST_DIFFERENCE',
@@ -574,7 +577,14 @@ class BookingPolicyService:
 
         now = timezone.now()
         diff_minutes = int((occ.start_at - now).total_seconds() / 60)
-        cutoff_hours = policy.get('cancellation_cutoff_hours', 2)
+        # Cancellation window is booking-type aware: members get the configured advance window
+        # (default 12h), while guest-pass and trial bookings use the shorter guest window
+        # (default 2h). This mirrors the studio policy: members 12h, guests/trials 2h.
+        _btype = (getattr(booking, 'booking_type', 'MEMBER') or 'MEMBER').upper()
+        _is_guest_or_trial = bool(getattr(booking, 'is_guest_pass', False) or _btype in ('GUEST', 'TRIAL'))
+        member_cutoff_hours = policy.get('cancellation_cutoff_hours', 12)
+        guest_cutoff_hours = policy.get('guest_cancellation_cutoff_hours', 2)
+        cutoff_hours = guest_cutoff_hours if _is_guest_or_trial else member_cutoff_hours
         cutoff_minutes = cutoff_hours * 60
 
         is_late = diff_minutes < cutoff_minutes

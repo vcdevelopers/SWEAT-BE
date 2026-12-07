@@ -2442,11 +2442,13 @@ class MobileClaimFreeTrialView(APIView):
         if not occurrence_id:
             return Response({'detail': 'occurrence_id is required.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # 1. Enforce 1-time Free Trial policy with slot-level idempotency
-        # Check if booking for this exact occurrence already exists
+        # 1. Enforce 1-time Free Trial policy with slot-level idempotency.
+        # Only an ACTIVE trial booking for this slot counts as "already claimed" -- a
+        # previously CANCELLED/declined/no-show/rescheduled trial must NOT block the member
+        # from booking this slot again (they cancelled, so they should be able to rebook).
         existing_booking = Booking.objects.using(alias).filter(
             user_profile=profile, occurrence_id=occurrence_id, booking_type='TRIAL'
-        ).first()
+        ).exclude(status__in=['CANCELLED', 'NO_SHOW', 'RESCHEDULED', 'DECLINED']).first()
 
         if existing_booking:
             return Response({
@@ -3198,6 +3200,35 @@ class MobileCancelBookingView(APIView):
             return Response({'detail': detail}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
             return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+        # If this was a trial booking, keep the CRM TrialBooking + lead in sync so the member can
+        # rebook. A cancelled mobile trial must flip the matching CRM TrialBooking to CANCELLED;
+        # otherwise it stays BOOKED, keeps the lead at TRIAL_BOOKED, and keeps counting as a used
+        # trial (trialed_program_ids reads TrialBooking status) -- which blocks rebooking.
+        if (booking.booking_type or '').upper() == 'TRIAL':
+            try:
+                from .models_crm import TrialBooking, TrialStatusHistory
+                _tbs = TrialBooking.objects.using(alias).filter(
+                    user_profile=profile,
+                    class_occurrence_id=booking.occurrence_id,
+                ).exclude(status__in=['CANCELLED', 'ATTENDED', 'NO_SHOW'])
+                for _tb in _tbs:
+                    _old = _tb.status
+                    _tb.status = 'CANCELLED'
+                    _tb.save(using=alias, update_fields=['status'])
+                    TrialStatusHistory.objects.using(alias).create(
+                        trial_booking=_tb,
+                        from_status=_old,
+                        to_status='CANCELLED',
+                        reason_code='MEMBER_APP_CANCEL',
+                        changed_by_user=user,
+                    )
+                    _lead = _tb.lead
+                    if _lead and _lead.current_status in ('TRIAL_BOOKED', 'TRIAL_CONFIRMED'):
+                        _lead.current_status = 'FOLLOW_UP_PENDING'
+                        _lead.save(using=alias, update_fields=['current_status'])
+            except Exception as _trial_sync_err:
+                logger.warning("Could not sync CRM trial cancellation for booking %s: %s", booking.id, _trial_sync_err)
 
         is_refunded = (session_action == 'RESTORE')
         is_guest_pass = bool(getattr(booking, 'is_guest_pass', False) or booking.booking_type == 'GUEST')
@@ -8059,6 +8090,36 @@ class MobilePassportTopupView(APIView):
             return Response({
                 'error': 'No remaining home sessions in your active membership. Please renew or purchase a new pack.',
                 'code': 'NO_HOME_SESSIONS_REMAINING'
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        # 2b. Passport top-up is ONLY available once the member's passport (cross-branch)
+        # sessions are fully EXHAUSTED, and only within an active membership (the active +
+        # non-expired filter above already enforces "within membership"). Passport lives WITHIN
+        # the membership -- it cannot be bought after expiry, and not while sessions remain.
+        # Aggregate passport balance across ALL active packs (mirrors MobileScheduleView's
+        # member_has_passport gate) so a member with passport left on any pack can't top up yet.
+        passport_ents_all = []
+        for _m in _active_mems:
+            passport_ents_all.extend(list(
+                _m.entitlements.using(alias).filter(
+                    status='ACTIVE', entitlement_type__in=['CROSS_BRANCH_SESSION', 'CROSS_BRANCH']
+                )
+            ))
+        if not passport_ents_all:
+            return Response({
+                'error': 'Your membership does not include cross-branch (passport) access. Please contact the studio to add it.',
+                'code': 'NO_PASSPORT_ENTITLEMENT'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        _passport_remaining = 0.0
+        for _pe in passport_ents_all:
+            if _pe.is_unlimited:
+                _passport_remaining = float('inf')
+                break
+            _passport_remaining += float(_pe.remaining_units or 0)
+        if _passport_remaining > 0:
+            return Response({
+                'error': 'You still have passport (cross-branch) sessions available. You can buy more only once they are fully used.',
+                'code': 'PASSPORT_NOT_EXHAUSTED'
             }, status=status.HTTP_400_BAD_REQUEST)
 
         # 3. Determine price per passport session. Fee precedence mirrors the actions endpoint

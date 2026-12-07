@@ -2389,52 +2389,66 @@ class MobileClaimFreeTrialView(APIView):
             ).first()
 
             if existing_user:
-                return Response(
-                    {
-                        'detail': 'An account with this email address or phone number already exists. Please log in to your account to book your trial session.',
-                        'code': 'AUTHENTICATION_REQUIRED',
-                        'requires_login': True,
-                    },
-                    status=status.HTTP_401_UNAUTHORIZED,
+                # Only a genuine MEMBER (someone holding an active membership) is asked to log in,
+                # so the trial books under their member account. A LEAD / prospect record -- OTP
+                # auto-provisioned, a CRM lead, or a previously-created trial lead -- has no real
+                # login the person knows, so reuse it to book the trial rather than dead-ending them
+                # with "please log in". Per-program trial limits below still prevent double trials.
+                from .models_memberships import Membership as _Membership
+                _existing_is_member = _Membership.objects.using(alias).filter(
+                    user_profile__user=existing_user, status='ACTIVE', end_date__gte=timezone.now().date()
+                ).exists()
+                if _existing_is_member:
+                    return Response(
+                        {
+                            'detail': 'An account with this email address or phone number already exists. Please log in to your account to book your trial session.',
+                            'code': 'AUTHENTICATION_REQUIRED',
+                            'requires_login': True,
+                        },
+                        status=status.HTTP_401_UNAUTHORIZED,
+                    )
+                user = existing_user
+                if tenant:
+                    tokens = _build_tenant_token(user, tenant, alias)
+                    auth_tokens = {'access': str(tokens.access_token), 'refresh': str(tokens)}
+            else:
+                org = Organization.objects.using(alias).filter(status='ACTIVE').first()
+                branch_id = data.get('branch_id') or data.get('branch')
+                branch = Branch.objects.using(alias).filter(id=branch_id).first() if branch_id else Branch.objects.using(alias).filter(status='ACTIVE').first()
+                base_username = email.split('@')[0] if email else f"lead_{uuid.uuid4().hex[:6]}"
+                username = base_username
+                idx = 1
+                while TenantUser.objects.using(alias).filter(username__iexact=username).exists():
+                    username = f"{base_username}_{idx}"
+                    idx += 1
+
+                user = TenantUser(
+                    organization=org,
+                    username=username,
+                    email=email,
+                    phone=phone,
+                    first_name=first_name or 'Trial',
+                    last_name=last_name or 'Guest',
+                    display_name=f"{first_name} {last_name}".strip() or 'Trial Guest',
+                    home_branch=branch,
+                    user_type='LEAD',
+                    status='ACTIVE',
+                    is_login_allowed=True,
                 )
+                user.set_password(f"Sweat@{uuid.uuid4().hex[:8]}")
+                user.save(using=alias)
 
-            org = Organization.objects.using(alias).filter(status='ACTIVE').first()
-            branch_id = data.get('branch_id') or data.get('branch')
-            branch = Branch.objects.using(alias).filter(id=branch_id).first() if branch_id else Branch.objects.using(alias).filter(status='ACTIVE').first()
-            base_username = email.split('@')[0] if email else f"lead_{uuid.uuid4().hex[:6]}"
-            username = base_username
-            idx = 1
-            while TenantUser.objects.using(alias).filter(username__iexact=username).exists():
-                username = f"{base_username}_{idx}"
-                idx += 1
+                member_role = Role.objects.using(alias).filter(code='MEMBER').first()
+                if member_role:
+                    RoleAssignment.objects.using(alias).get_or_create(
+                        user=user,
+                        role=member_role,
+                        defaults={'branch': branch, 'is_active': True}
+                    )
 
-            user = TenantUser(
-                organization=org,
-                username=username,
-                email=email,
-                phone=phone,
-                first_name=first_name or 'Trial',
-                last_name=last_name or 'Guest',
-                display_name=f"{first_name} {last_name}".strip() or 'Trial Guest',
-                home_branch=branch,
-                user_type='LEAD',
-                status='ACTIVE',
-                is_login_allowed=True,
-            )
-            user.set_password(f"Sweat@{uuid.uuid4().hex[:8]}")
-            user.save(using=alias)
-
-            member_role = Role.objects.using(alias).filter(code='MEMBER').first()
-            if member_role:
-                RoleAssignment.objects.using(alias).get_or_create(
-                    user=user,
-                    role=member_role,
-                    defaults={'branch': branch, 'is_active': True}
-                )
-
-            if tenant:
-                tokens = _build_tenant_token(user, tenant, alias)
-                auth_tokens = {'access': str(tokens.access_token), 'refresh': str(tokens)}
+                if tenant:
+                    tokens = _build_tenant_token(user, tenant, alias)
+                    auth_tokens = {'access': str(tokens.access_token), 'refresh': str(tokens)}
 
         profile = _get_or_create_user_profile(user, alias)
 

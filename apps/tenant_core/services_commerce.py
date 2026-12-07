@@ -316,23 +316,9 @@ class CommerceService:
                     )
                 except Exception as e:
                     logger.warning("Failed to accrue reward points for order %s in record_payment: %s", order.id, e)
-
-                # Balance now fully cleared: lift any partial-payment entitlement cap so the
-                # member receives the full package allocation.
-                try:
-                    from django.conf import settings as _dj_settings
-                    if getattr(_dj_settings, 'PARTIAL_PAYMENT_ACCESS_ENABLED', True):
-                        from .services_memberships import MembershipLifecycleService
-                        from .models import Membership
-                        active_memberships = Membership.objects.using(alias).filter(
-                            source_order=order, status='ACTIVE',
-                        )
-                        for _mem in active_memberships:
-                            MembershipLifecycleService.uncap_entitlements_full(
-                                _mem, db_alias=alias, actor_user=actor,
-                            )
-                except Exception as uncap_err:
-                    logger.warning("Failed to uncap entitlements on full payment for order %s: %s", order.id, uncap_err)
+                # Order is now fully paid -> the partial-payment booking cap no longer applies
+                # (MembershipLifecycleService.partial_payment_cap keys off order.status), so the
+                # member's full package allocation becomes bookable automatically. No action needed.
             else:
                 order.status = 'PARTIALLY_PAID'
                 order.save(using=alias)

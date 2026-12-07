@@ -59,14 +59,14 @@ class MembershipLifecycleService:
         start_date: Optional[date] = None,
         db_alias: Optional[str] = None,
         created_by_user: Optional[TenantUser] = None,
-        entitlement_cap: Optional[int] = None,
     ) -> Membership:
         """
         Activates a new membership, creates immutable contract snapshot, and initializes entitlements.
 
-        entitlement_cap: when set (partial-payment activation), each finite entitlement is capped to
-        this many units (and an otherwise-unlimited entitlement becomes finite at the cap). Full
-        allocation is restored later by uncap_entitlements_full() once the order is fully paid.
+        Entitlements are always created at their FULL package allocation, even when the order is only
+        partially paid — the profile shows the complete package. While the source order is not fully
+        paid, a flat booking cap (PARTIAL_PAYMENT_ENTITLEMENT_CAP) is enforced at consume time (see
+        consume_entitlement); the cap lifts automatically once the order status becomes PAID.
         """
         alias = db_alias or get_current_tenant_db_alias() or 'default'
         with transaction.atomic(using=alias):
@@ -202,46 +202,29 @@ class MembershipLifecycleService:
             now_dt = timezone.now()
             end_dt = timezone.make_aware(datetime.combine(end, datetime.max.time()))
 
-            _cap = Decimal(str(entitlement_cap)) if entitlement_cap is not None else None
             for ed in entitlements_def_qs:
-                # Partial-payment activation: cap each finite entitlement to `_cap`, and
-                # turn an otherwise-unlimited entitlement into a finite one at the cap.
-                _ent_is_unlimited = ed.is_unlimited
-                _ent_allocated = ed.allocated_units
-                if _cap is not None:
-                    if _ent_is_unlimited:
-                        _ent_is_unlimited = False
-                        _ent_allocated = _cap
-                    elif _ent_allocated is not None:
-                        _ent_allocated = min(_ent_allocated, _cap)
                 ent = MembershipEntitlement.objects.using(alias).create(
                     membership=membership,
                     source_definition=ed,
                     entitlement_type=ed.entitlement_type,
                     reference_type=ed.reference_type,
                     reference_id=ed.reference_id,
-                    allocated_units=_ent_allocated,
+                    allocated_units=ed.allocated_units,
                     consumed_units=Decimal('0.00'),
-                    is_unlimited=_ent_is_unlimited,
+                    is_unlimited=ed.is_unlimited,
                     valid_from=now_dt,
                     valid_until=end_dt,
                     status='ACTIVE',
                 )
 
                 # Record ledger row
-                alloc_units = _ent_allocated if not _ent_is_unlimited else Decimal('999999.00')
-                _reason_code = 'INITIAL_PURCHASE_CAPPED' if _cap is not None else 'INITIAL_PURCHASE'
-                _reason_text = (
-                    f"Partial-payment allocation (capped at {_cap}) from contract {contract_snapshot.id}"
-                    if _cap is not None
-                    else f"Initial allocation from contract {contract_snapshot.id}"
-                )
+                alloc_units = ed.allocated_units if not ed.is_unlimited else Decimal('999999.00')
                 MembershipEntitlementLedger.objects.using(alias).create(
                     membership_entitlement=ent,
                     transaction_type='ALLOCATION',
                     units=alloc_units,
-                    reason_code=_reason_code,
-                    reason_text=_reason_text,
+                    reason_code='INITIAL_PURCHASE',
+                    reason_text=f"Initial allocation from contract {contract_snapshot.id}",
                     balance_after=alloc_units,
                     created_by_user=created_by_user,
                 )
@@ -320,63 +303,27 @@ class MembershipLifecycleService:
             return membership
 
     @classmethod
-    def uncap_entitlements_full(
-        cls,
-        membership: Membership,
-        db_alias: Optional[str] = None,
-        actor_user: Optional[TenantUser] = None,
-    ) -> Membership:
-        """Restore a partial-payment (capped) membership to its full package allocation.
-
-        Called once the order is fully paid. For each entitlement whose source
-        definition allows more than the capped amount, raise ``allocated_units`` back
-        to the definition value (and re-flag unlimited entitlements as unlimited).
-        No-op for entitlements that are already at/above their definition.
-        """
-        alias = db_alias or getattr(membership, '_state', None) and membership._state.db or 'default'
-        now_dt = timezone.now()
-        with transaction.atomic(using=alias):
-            ents = (
-                MembershipEntitlement.objects.using(alias)
-                .select_for_update()
-                .filter(membership=membership)
-                .select_related('source_definition')
-            )
-            for ent in ents:
-                sd = ent.source_definition
-                if sd is None:
-                    continue
-                if sd.is_unlimited:
-                    if not ent.is_unlimited:
-                        ent.is_unlimited = True
-                        ent.save(using=alias, update_fields=['is_unlimited', 'updated_at'])
-                        MembershipEntitlementLedger.objects.using(alias).create(
-                            membership_entitlement=ent,
-                            transaction_type='ADJUSTMENT',
-                            units=Decimal('999999.00'),
-                            reason_code='PARTIAL_PAYMENT_UNCAPPED',
-                            reason_text='Full payment received: unlimited access restored',
-                            balance_after=Decimal('999999.00'),
-                            created_by_user=actor_user,
-                        )
-                    continue
-                full_alloc = sd.allocated_units
-                if full_alloc is None:
-                    continue
-                current_alloc = ent.allocated_units or Decimal('0.00')
-                if current_alloc < full_alloc:
-                    delta = full_alloc - current_alloc
-                    cls.adjust_entitlement(
-                        membership=membership,
-                        entitlement_id=str(ent.id),
-                        entitlement_type=ent.entitlement_type,
-                        units_delta=delta,
-                        reason_code='PARTIAL_PAYMENT_UNCAPPED',
-                        reason_text='Full payment received: full allocation restored',
-                        actor_user=actor_user,
-                        db_alias=alias,
-                    )
-        return membership
+    def partial_payment_cap(cls, membership: Membership, alias: str) -> Optional[Decimal]:
+        """Flat per-entitlement booking cap that applies while the membership's source order
+        is only partially paid, or None when no cap applies (order fully paid / feature off /
+        no source order). The member still SEES the full package allocation; this only limits
+        how much can be consumed until the balance is cleared."""
+        from django.conf import settings as _s
+        if not getattr(_s, 'PARTIAL_PAYMENT_ACCESS_ENABLED', True):
+            return None
+        order_id = getattr(membership, 'source_order_id', None)
+        if not order_id:
+            return None
+        from .models import Order
+        status = (
+            Order.objects.using(alias)
+            .filter(id=order_id)
+            .values_list('status', flat=True)
+            .first()
+        )
+        if status != 'PARTIALLY_PAID':
+            return None
+        return Decimal(str(getattr(_s, 'PARTIAL_PAYMENT_ENTITLEMENT_CAP', 12)))
 
     @classmethod
     def _active_session_balance(cls, membership: Membership, alias: str):
@@ -483,6 +430,17 @@ class MembershipLifecycleService:
                         code="PAYMENT_APPROVAL_PENDING_LIMIT_REACHED"
                     )
                 raise ValidationError(f"No active entitlement of type '{entitlement_type}' found on this membership.")
+
+            # Partial-payment booking cap: the member SEES the full package allocation, but while
+            # the source order is only partially paid they may consume at most
+            # PARTIAL_PAYMENT_ENTITLEMENT_CAP units from this pool. The cap lifts automatically once
+            # the order status becomes PAID (no uncap step needed — allocation was never reduced).
+            _pp_cap = cls.partial_payment_cap(membership, alias)
+            if _pp_cap is not None and (ent.consumed_units + units) > _pp_cap:
+                raise ValidationError(
+                    f"Partial payment pending: you can use up to {int(_pp_cap)} from this package until the balance is paid. Please pay the remaining amount to unlock the rest.",
+                    code="PARTIAL_PAYMENT_CAP_REACHED",
+                )
 
             if not ent.is_unlimited:
                 remaining = ent.remaining_units

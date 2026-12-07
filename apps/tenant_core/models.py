@@ -225,9 +225,9 @@ __all__ += [
     'AccessPass',
 ]
 
-from .models_devices import TurnstileDevice  # noqa: E402
+from .models_devices import TurnstileDevice, TimeWatchPunch  # noqa: E402
 
-__all__ += ['TurnstileDevice']
+__all__ += ['TurnstileDevice', 'TimeWatchPunch']
 
 from .models_referrals import (
     ReferralProgram,

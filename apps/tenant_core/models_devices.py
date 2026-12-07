@@ -140,3 +140,65 @@ class TurnstileDevice(models.Model):
             # Booking has no category (e.g. Elite open access) → allow on all universal devices
             return not bool(self.class_category_code)
         return self.class_category_code.strip().upper() == category_code.strip().upper()
+
+
+class TimeWatchPunch(models.Model):
+    """
+    Raw landing table for TimeWatch (TWAPI) turnstile punches.
+
+    The TWAPI gateway does not push to us; a scheduled sync pulls GetPunchData and
+    upserts each punch here (idempotent via dedupe_key). This is the durable, permanent
+    log of every physical punch. Attribution to a SWEAT member (user_profile) and the
+    reconciled AccessEvent are filled in when we can match the device UserID — which
+    happens for members we registered via AddUser. Unmatched punches (e.g. legacy
+    iDMS face enrollments) are retained with user_profile NULL for later reconciliation.
+    """
+    DIRECTION_CHOICES = [('ENTRY', 'Entry'), ('EXIT', 'Exit'), ('UNKNOWN', 'Unknown')]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+
+    # Raw feed, as returned by TWAPI GetPunchData
+    device_serial = models.CharField(max_length=100, db_index=True)
+    tw_user_id = models.CharField(max_length=64, db_index=True, help_text='UserID as reported by the device.')
+    punch_time = models.DateTimeField(db_index=True)
+    in_out_mode = models.CharField(max_length=16, blank=True, default='')
+    verify_mode = models.CharField(max_length=32, blank=True, default='', help_text='Face / Card / etc.')
+
+    # Idempotency: deterministic hash of (serial, user, punch_time) — one row per real punch.
+    dedupe_key = models.CharField(max_length=64, unique=True)
+
+    # Resolved context (best-effort)
+    device = models.ForeignKey(
+        TurnstileDevice, on_delete=models.SET_NULL, null=True, blank=True, related_name='timewatch_punches',
+    )
+    branch = models.ForeignKey(
+        Branch, on_delete=models.SET_NULL, null=True, blank=True, related_name='timewatch_punches',
+    )
+    direction = models.CharField(max_length=10, choices=DIRECTION_CHOICES, default='UNKNOWN')
+
+    # Reconciliation: set once the punch is matched to a member + logged as an AccessEvent.
+    user_profile = models.ForeignKey(
+        'tenant_core.UserProfile', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='timewatch_punches',
+    )
+    access_event = models.ForeignKey(
+        'tenant_core.AccessEvent', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='timewatch_punches',
+    )
+    is_matched = models.BooleanField(default=False, db_index=True)
+
+    raw = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        app_label = 'tenant_core'
+        db_table = 'timewatch_punches'
+        ordering = ['-punch_time']
+        indexes = [
+            models.Index(fields=['device_serial', 'punch_time']),
+            models.Index(fields=['is_matched', 'punch_time']),
+            models.Index(fields=['tw_user_id', 'punch_time']),
+        ]
+
+    def __str__(self) -> str:
+        return f'TWPunch {self.tw_user_id}@{self.device_serial} {self.punch_time:%Y-%m-%d %H:%M} ({self.direction})'

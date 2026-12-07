@@ -38,6 +38,11 @@ if not DEBUG:
 # TimeWatch / Turnstile Edge Service Integration
 EDGE_SERVICE_API_KEY = os.getenv('EDGE_SERVICE_API_KEY', '')
 
+# TimeWatch TWAPI 2.0 gateway (HT-Series face/QR turnstiles). The key is sensitive and must
+# only be set in the environment — never commit it. Base URL defaults to the live gateway.
+TIMEWATCH_API_BASE_URL = os.getenv('TIMEWATCH_API_BASE_URL', 'http://156.238.99.79:9600/TimeWatchAPI/')
+TIMEWATCH_API_KEY = os.getenv('TIMEWATCH_API_KEY', '')
+
 if not DEBUG:
     # Production security defaults (enforced when DEBUG is False)
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')

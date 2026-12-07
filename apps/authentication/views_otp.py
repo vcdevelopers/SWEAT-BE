@@ -652,7 +652,12 @@ class VerifyOTPView(APIView):
         from apps.tenant_core.models_org import Organization, Branch
         org = Organization.objects.using(alias).first()
 
-        # If user does not exist, auto-provision member account
+        # If user does not exist, auto-provision a LEAD account.
+        # A brand-new phone (no existing account) is a prospect, NOT a paying member -- real
+        # members already have an account from their purchase. Creating these as MEMBER wrongly
+        # showed trial leads as members and broke the trial flow. They are provisioned as LEAD
+        # (same as the claim-free-trial flow) and _get_or_create_user_profile's promote-only
+        # self-heal upgrades them to MEMBER automatically once they hold an active membership.
         if not user:
             clean_digits = re.sub(r'\D', '', phone)
             base_username = f"member_{clean_digits[-10:]}"
@@ -673,7 +678,7 @@ class VerifyOTPView(APIView):
                 last_name=clean_digits[-4:],
                 display_name=f"Member {clean_digits[-4:]}",
                 home_branch=default_branch,
-                user_type='MEMBER',
+                user_type='LEAD',
                 status='ACTIVE',
                 is_login_allowed=True,
             )

@@ -5595,7 +5595,7 @@ class MemberViewSet(viewsets.ViewSet):
         if not query:
             return Response({'results': [], 'count': 0}, status=status.HTTP_200_OK)
 
-        from .services_legacy_live_sync import search_legacy_members
+        from .services_legacy_live_sync import search_legacy_members, LegacyUnavailable
         try:
             results = search_legacy_members(query)
             sanitized_results = []
@@ -5607,6 +5607,10 @@ class MemberViewSet(viewsets.ViewSet):
                 else:
                     sanitized_results.append(row)
             return Response({'results': sanitized_results, 'count': len(sanitized_results)}, status=status.HTTP_200_OK)
+        except LegacyUnavailable:
+            # Legacy DB unreachable (circuit breaker open): degrade gracefully instead of 500ing
+            # the CRM search box. Local search still works via the normal member endpoints.
+            return Response({'results': [], 'count': 0, 'legacy_unavailable': True}, status=status.HTTP_200_OK)
         except Exception as e:
             logger.error(f"Legacy search failed: {e}", exc_info=True)
             return Response({'error': str(e), 'results': [], 'count': 0}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)

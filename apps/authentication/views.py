@@ -1198,7 +1198,7 @@ class MeView(APIView):
                     ]
                 else:
                     from apps.tenant_core.models_users import UserBranch
-                    for ub in UserBranch.objects.using(db_alias).filter(user=tenant_user, is_active=True, status='ACTIVE').select_related('branch', 'branch__location'):
+                    for ub in UserBranch.objects.using(db_alias).filter(user=user, is_active=True, status='ACTIVE').select_related('branch', 'branch__location'):
                         if ub.branch and ub.branch.status == 'ACTIVE':
                             loc = ub.branch.location
                             allowed_branches.append({

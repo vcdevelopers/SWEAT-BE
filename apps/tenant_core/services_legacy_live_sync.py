@@ -24,6 +24,24 @@ logger = logging.getLogger(__name__)
 
 SWEAT_NS = uuid.UUID('e6a23bd5-cdf7-4fd9-a921-9bc848db4052')
 
+# Circuit breaker: when the legacy MySQL is unreachable, a 10s connect timeout on every
+# caller (NO_SHOW reconciliation, legacy-search, legacy-sync, attendance sync) stacks up and
+# makes the CRM slow / time out. Once a connect fails we mark legacy "down" for a cooldown and
+# fail subsequent attempts INSTANTLY, so one dead dependency can't block request threads.
+_LEGACY_BREAKER = {'down_until': 0.0}
+
+
+class LegacyUnavailable(RuntimeError):
+    """Raised fast (no socket wait) while the legacy DB is in the breaker cooldown."""
+
+
+def _breaker_seconds() -> int:
+    try:
+        return int(os.getenv('LEGACY_DB_BREAKER_SEC', '120'))
+    except (TypeError, ValueError):
+        return 120
+
+
 def gen_uuid(prefix: str, val) -> str:
     return str(uuid.uuid5(SWEAT_NS, f"{prefix}:{val}"))
 
@@ -31,12 +49,22 @@ def get_legacy_db_connection():
     """
     Establishes connection to the legacy MySQL database.
     Supports PyMySQL, mysql.connector, or MySQLdb.
+    Fast-fails via a circuit breaker while the legacy host is known-down.
     """
+    import time as _time
+    now = _time.monotonic()
+    if now < _LEGACY_BREAKER['down_until']:
+        raise LegacyUnavailable("legacy DB marked down (circuit breaker open); skipping connect")
+
     host = os.getenv('LEGACY_DB_HOST', '3.108.108.46')
     port = int(os.getenv('LEGACY_DB_PORT', '3306'))
     db = os.getenv('LEGACY_DB_NAME', 'bpcadmin')
     user = os.getenv('LEGACY_DB_USER', 'root')
     password = os.getenv('LEGACY_DB_PASSWORD', '')
+    try:
+        connect_timeout = int(os.getenv('LEGACY_DB_CONNECT_TIMEOUT', '3'))
+    except (TypeError, ValueError):
+        connect_timeout = 3
 
     driver = None
     try:
@@ -56,15 +84,23 @@ def get_legacy_db_connection():
     if not driver:
         raise RuntimeError("No MySQL client driver found. Please run 'pip install pymysql' on the server.")
 
-    conn = driver.connect(
-        host=host,
-        port=port,
-        user=user,
-        password=password,
-        database=db,
-        charset='utf8mb4',
-        connect_timeout=10,
-    )
+    import time as _time
+    try:
+        conn = driver.connect(
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            database=db,
+            charset='utf8mb4',
+            connect_timeout=connect_timeout,
+        )
+    except Exception:
+        # Trip the breaker so the next callers fail fast instead of each waiting the timeout.
+        _LEGACY_BREAKER['down_until'] = _time.monotonic() + _breaker_seconds()
+        raise
+    # Reachable again — clear any open breaker.
+    _LEGACY_BREAKER['down_until'] = 0.0
     return conn
 
 def search_legacy_members(query: str) -> list[dict]:

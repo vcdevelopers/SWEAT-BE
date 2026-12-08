@@ -21,6 +21,26 @@ BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 BASE62_BASE = 62
 
 
+def _timewatch_host() -> str:
+    """Host of the TimeWatch (TWAPI) gateway, parsed from settings. TurnstileDevice rows at
+    this host are TimeWatch turnstiles managed by the TimeWatch integration — they speak TWAPI,
+    NOT the Dahua RPC2 protocol, so the Dahua push/purge below must skip them (otherwise every
+    booking fires a register_card at the gateway's /RPC2_Login and 404s)."""
+    try:
+        from django.conf import settings
+        from urllib.parse import urlparse
+        base = getattr(settings, 'TIMEWATCH_API_BASE_URL', '') or ''
+        return (urlparse(base).hostname or '').strip()
+    except Exception:
+        return ''
+
+
+def _dahua_devices(qs):
+    """Restrict a TurnstileDevice queryset to Dahua terminals (exclude TimeWatch gateway devices)."""
+    tw_host = _timewatch_host()
+    return qs.exclude(host=tw_host) if tw_host else qs
+
+
 def generate_compact_qr_token(seed_bytes: Optional[bytes] = None) -> str:
     """
     Generates a cryptographically secure 128-bit token encoded in Base62.
@@ -119,7 +139,7 @@ def push_qr_to_studio_terminals(
             logger.debug('push_qr_to_studio_terminals: no tenant DB alias; push skipped.')
             return
 
-        qs = TurnstileDevice.objects.using(alias).filter(is_active=True)
+        qs = _dahua_devices(TurnstileDevice.objects.using(alias).filter(is_active=True))
         if branch:
             qs = qs.filter(branch=branch)
 
@@ -180,7 +200,7 @@ def purge_qr_from_branch_terminals(
         alias = db_alias or get_tenant_db_alias()
         if not alias:
             return
-        qs = TurnstileDevice.objects.using(alias).filter(is_active=True)
+        qs = _dahua_devices(TurnstileDevice.objects.using(alias).filter(is_active=True))
         if branch_id:
             qs = qs.filter(branch_id=branch_id)
         for dev in qs:

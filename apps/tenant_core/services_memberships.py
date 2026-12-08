@@ -2102,6 +2102,15 @@ class MembershipLifecycleService:
         from django.db.models import Q
         alias = db_alias or get_current_tenant_db_alias() or 'default'
 
+        def _usable_first(qs):
+            # A membership can carry duplicate pools of one type (e.g. an INACTIVE migration copy).
+            # Always adjust the pool the member actually books from: ACTIVE, then EXHAUSTED, then any.
+            return (
+                qs.filter(status='ACTIVE').order_by('created_at').first()
+                or qs.filter(status='EXHAUSTED').order_by('created_at').first()
+                or qs.order_by('created_at').first()
+            )
+
         with transaction.atomic(using=alias):
             ent = None
             if entitlement_id:
@@ -2111,10 +2120,10 @@ class MembershipLifecycleService:
                 ).first()
 
             if not ent and entitlement_type:
-                ent = MembershipEntitlement.objects.using(alias).select_for_update().filter(
+                ent = _usable_first(MembershipEntitlement.objects.using(alias).select_for_update().filter(
                     membership=membership,
                     entitlement_type=entitlement_type,
-                ).first()
+                ))
 
             if not ent and entitlement_type:
                 # Fallback for UI aliases: e.g. 'HOME_BRANCH_SESSION' -> 'CLASS_SESSION',
@@ -2125,26 +2134,26 @@ class MembershipLifecycleService:
                 et_lower = (entitlement_type or '').lower()
                 candidate_qs = MembershipEntitlement.objects.using(alias).select_for_update().filter(membership=membership)
                 if 'cross' in et_lower or 'passport' in et_lower:
-                    ent = candidate_qs.filter(
+                    ent = _usable_first(candidate_qs.filter(
                         Q(entitlement_type__icontains='cross') |
                         Q(entitlement_type__icontains='passport')
-                    ).first()
+                    ))
                 elif 'personal' in et_lower or 'pt' in et_lower:
-                    ent = candidate_qs.filter(
+                    ent = _usable_first(candidate_qs.filter(
                         Q(entitlement_type__icontains='personal') |
                         Q(entitlement_type__icontains='pt')
-                    ).first()
+                    ))
                 elif 'assess' in et_lower:
-                    ent = candidate_qs.filter(entitlement_type__icontains='assess').first()
+                    ent = _usable_first(candidate_qs.filter(entitlement_type__icontains='assess'))
                 elif 'home' in et_lower or 'session' in et_lower or 'class' in et_lower:
-                    ent = candidate_qs.filter(
+                    ent = _usable_first(candidate_qs.filter(
                         Q(entitlement_type__icontains='class') |
                         Q(entitlement_type__icontains='home') |
                         Q(entitlement_type__icontains='session') |
                         Q(entitlement_type__iexact='CLASS_SESSION')
                     ).exclude(
                         Q(entitlement_type__icontains='cross') | Q(entitlement_type__icontains='passport')
-                    ).first()
+                    ))
 
             if not ent:
                 now_dt = timezone.now()

@@ -4814,7 +4814,12 @@ class MemberViewSet(viewsets.ViewSet):
             occurrence__start_at__gte=timezone.now(),
         ).count()
 
-        ent = MembershipEntitlement.objects.using(alias).filter(membership=active_m, entitlement_type=entitlement_type).first()
+        _ent_qs = MembershipEntitlement.objects.using(alias).filter(membership=active_m, entitlement_type=entitlement_type)
+        ent = (
+            _ent_qs.filter(status='ACTIVE').order_by('created_at').first()
+            or _ent_qs.filter(status='EXHAUSTED').order_by('created_at').first()
+            or _ent_qs.order_by('created_at').first()
+        )
         if ent and not ent.is_unlimited and units_delta < Decimal('0.00'):
             current_rem = ent.remaining_units or Decimal('0.00')
             if (current_rem + units_delta) < Decimal(str(active_reservations)):

@@ -24,8 +24,8 @@ from .services_access_control import generate_booking_qr_token
 logger = logging.getLogger(__name__)
 
 IST = timezone.get_fixed_timezone(330)
-PRE_MIN = 20   # open the access window this many minutes before class start
-POST_MIN = 30  # ...and keep it this many minutes after class end
+PRE_MIN = 10   # open the access window this many minutes before class start
+POST_MIN = 10  # ...and keep it this many minutes after class end
 
 
 def _fmt(dt):

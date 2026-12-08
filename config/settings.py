@@ -355,11 +355,19 @@ REST_FRAMEWORK = {
 JWT_ACCESS_MINUTES = int(os.getenv('JWT_ACCESS_TOKEN_LIFETIME_MINUTES', str(24 * 60)))  # Default 24 hours (1440 minutes)
 JWT_REFRESH_DAYS = int(os.getenv('JWT_REFRESH_TOKEN_LIFETIME_DAYS', '7'))
 
+# Refresh-token rotation. When ON, every refresh swaps the refresh token and blacklists the old
+# one — but that causes spurious 401 -> forced re-logins whenever a client presents the previous
+# token (parallel tabs, mobile+web on one account, or a rotated cookie that didn't persist). We
+# default it OFF so the refresh token stays valid for its full lifetime; explicit logout still
+# blacklists it, and is_token_revoked() still allows global session revocation. Re-enable with
+# JWT_ROTATE_REFRESH_TOKENS=true only once the client reliably persists the rotated token.
+JWT_ROTATE_REFRESH = os.getenv('JWT_ROTATE_REFRESH_TOKENS', 'false').lower() in ('true', '1', 't', 'yes')
+
 SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(minutes=JWT_ACCESS_MINUTES),
     'REFRESH_TOKEN_LIFETIME': timedelta(days=JWT_REFRESH_DAYS),
-    'ROTATE_REFRESH_TOKENS': True,
-    'BLACKLIST_AFTER_ROTATION': True,
+    'ROTATE_REFRESH_TOKENS': JWT_ROTATE_REFRESH,
+    'BLACKLIST_AFTER_ROTATION': JWT_ROTATE_REFRESH,
     'UPDATE_LAST_LOGIN': True,
     'ALGORITHM': 'HS256',
     'SIGNING_KEY': SECRET_KEY,

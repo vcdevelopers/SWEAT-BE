@@ -3970,7 +3970,9 @@ class MemberViewSet(viewsets.ViewSet):
                 cur_is_credit_based = True
                 cur_sessions = int(credit_ent.allocated_units or credit_ent.remaining_units or 0)
             else:
-                ent = active_m.entitlements.using(alias).filter(status='ACTIVE').first()
+                ent = active_m.entitlements.using(alias).filter(status='ACTIVE').exclude(
+                    entitlement_type__in=['CROSS_BRANCH', 'CROSS_BRANCH_SESSION']
+                ).order_by('created_at').first()
                 if ent and ent.remaining_units is not None:
                     cur_sessions = int(ent.remaining_units)
                 else:

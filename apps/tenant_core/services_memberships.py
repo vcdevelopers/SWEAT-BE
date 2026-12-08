@@ -326,6 +326,32 @@ class MembershipLifecycleService:
         return Decimal(str(getattr(_s, 'PARTIAL_PAYMENT_ENTITLEMENT_CAP', 12)))
 
     @classmethod
+    def _primary_pools(cls, membership: Membership, alias: str) -> Dict[str, Any]:
+        """One pool per entitlement type: the pool the member really uses.
+        A membership can carry duplicate pools of the same type (e.g. an INACTIVE migration copy);
+        INACTIVE/CANCELLED pools are never used, and among the rest ACTIVE wins, then EXPIRED,
+        then EXHAUSTED (a pool with units left beats an empty one; oldest first on a tie)."""
+        rank = {'ACTIVE': 0, 'EXPIRED': 1, 'EXHAUSTED': 2}
+        best: Dict[str, Any] = {}
+        for e in MembershipEntitlement.objects.using(alias).filter(
+            membership=membership, status__in=list(rank.keys())
+        ).order_by('created_at'):
+            key = (rank[e.status], 0 if (e.is_unlimited or (e.remaining_units or Decimal('0.00')) > 0) else 1)
+            cur = best.get(e.entitlement_type)
+            if cur is None or key < cur[0]:
+                best[e.entitlement_type] = (key, e)
+        return {t: v[1] for t, v in best.items()}
+
+    @classmethod
+    def _revive_primary_pools(cls, membership: Membership, end_dt, alias: str) -> None:
+        """Extension/reactivation: move every live pool's validity to end_dt and re-open only the
+        primary pool of each type, so a membership never ends up with two ACTIVE pools of one type."""
+        membership.entitlements.using(alias).filter(status__in=['ACTIVE', 'EXPIRED']).update(valid_until=end_dt)
+        primary_ids = [e.id for e in cls._primary_pools(membership, alias).values() if e.status in ('ACTIVE', 'EXPIRED')]
+        if primary_ids:
+            MembershipEntitlement.objects.using(alias).filter(id__in=primary_ids).update(status='ACTIVE')
+
+    @classmethod
     def _active_session_balance(cls, membership: Membership, alias: str):
         """(has_unlimited, remaining_units) across the membership's ACTIVE entitlements."""
         ents = list(
@@ -419,7 +445,7 @@ class MembershipLifecycleService:
                 membership=membership,
                 entitlement_type=entitlement_type,
                 status='ACTIVE',
-            ).first()
+            ).order_by('created_at').first()
 
             if not ent:
                 if membership.legacy_reference and 'PROVISIONAL_CASH' in membership.legacy_reference:
@@ -734,8 +760,15 @@ class MembershipLifecycleService:
         Returns (has_remaining: bool, remaining_sessions: Decimal).
         """
         alias = db_alias or get_current_tenant_db_alias() or 'default'
-        ents = membership.entitlements.using(alias).all()
-        if not ents.exists():
+        # Count each pool type once (duplicate/INACTIVE copies ignored). Passport pools are a
+        # cross-branch sub-limit of the home pool (a passport booking deducts both), so they are
+        # not added on top when a home/class pool exists.
+        pools = cls._primary_pools(membership, alias)
+        cross_types = {'CROSS_BRANCH', 'CROSS_BRANCH_SESSION'}
+        if any(t not in cross_types for t in pools):
+            pools = {t: e for t, e in pools.items() if t not in cross_types}
+        ents = list(pools.values())
+        if not ents:
             return False, Decimal('0.00')
         total = Decimal('0.00')
         has_unlimited = False
@@ -1610,10 +1643,7 @@ class MembershipLifecycleService:
 
         # Update valid_until on active and expired entitlements
         end_dt = timezone.make_aware(datetime.combine(new_end, datetime.max.time()))
-        membership.entitlements.using(alias).filter(status__in=['ACTIVE', 'EXPIRED']).update(
-            valid_until=end_dt,
-            status='ACTIVE'
-        )
+        cls._revive_primary_pools(membership, end_dt, alias)
 
         # Record append-only extension audit and fee entry
         extension = MembershipExtension.objects.using(alias).create(
@@ -1810,9 +1840,7 @@ class MembershipLifecycleService:
         membership.save(using=alias, update_fields=['end_date', 'status', 'reactivation_count', 'updated_at'])
 
         end_dt = timezone.make_aware(datetime.combine(new_end, datetime.max.time()))
-        membership.entitlements.using(alias).filter(status__in=['ACTIVE', 'EXPIRED']).update(
-            valid_until=end_dt, status='ACTIVE'
-        )
+        cls._revive_primary_pools(membership, end_dt, alias)
 
         extension = MembershipExtension.objects.using(alias).create(
             membership=membership,

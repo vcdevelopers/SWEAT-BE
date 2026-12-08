@@ -499,10 +499,29 @@ class MembershipLifecycleService:
         """
         alias = db_alias or get_current_tenant_db_alias() or 'default'
         with transaction.atomic(using=alias):
-            ent = MembershipEntitlement.objects.using(alias).select_for_update().filter(
+            candidates = MembershipEntitlement.objects.using(alias).select_for_update().filter(
                 membership=membership,
                 entitlement_type=entitlement_type,
-            ).first()
+            )
+            ent = None
+            # Refund to the exact pool this booking was deducted from. A membership can carry
+            # duplicate pools of the same type (e.g. an INACTIVE migration copy); picking "any"
+            # pool sent refunds to the inactive one, so the member never got the session back.
+            if booking_id:
+                consumed_ent_id = MembershipEntitlementLedger.objects.using(alias).filter(
+                    booking_id=booking_id,
+                    transaction_type='CONSUMPTION',
+                    membership_entitlement__membership=membership,
+                    membership_entitlement__entitlement_type=entitlement_type,
+                ).order_by('-created_at').values_list('membership_entitlement_id', flat=True).first()
+                if consumed_ent_id:
+                    ent = candidates.filter(id=consumed_ent_id).first()
+            if not ent:
+                ent = (
+                    candidates.filter(status='ACTIVE').order_by('created_at').first()
+                    or candidates.filter(status='EXHAUSTED').order_by('created_at').first()
+                    or candidates.order_by('created_at').first()
+                )
 
             if not ent:
                 raise ValidationError(f"Entitlement '{entitlement_type}' not found on this membership.")

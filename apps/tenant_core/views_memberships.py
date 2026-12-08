@@ -327,7 +327,9 @@ class MembershipViewSet(viewsets.ModelViewSet):
     def reactivation_quote(self, request, pk=None):
         membership = self.get_object()
         db = _get_db(request)
-        res = MembershipLifecycleService.calculate_reactivation(membership=membership, db_alias=db)
+        _raw_days = request.data.get('days') if request.method == 'POST' else request.query_params.get('days')
+        days = int(_raw_days) if (_raw_days not in (None, '')) else None
+        res = MembershipLifecycleService.calculate_reactivation(membership=membership, days=days, db_alias=db)
         return Response(res, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=['post'], url_path='reactivate')
@@ -335,9 +337,12 @@ class MembershipViewSet(viewsets.ModelViewSet):
         membership = self.get_object()
         db = _get_db(request)
         reason = (request.data.get('reason_text') or request.data.get('reason') or 'Admin post-expiry reactivation').strip()
+        _raw_days = request.data.get('days')
+        days = int(_raw_days) if (_raw_days not in (None, '')) else None
         try:
             updated_membership, extension = MembershipLifecycleService.reactivate_membership(
                 membership=membership,
+                days=days,
                 reason_text=reason,
                 approved_by_user=request.user,
                 db_alias=db,

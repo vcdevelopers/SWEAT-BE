@@ -1683,21 +1683,33 @@ class MembershipLifecycleService:
     def calculate_reactivation(
         cls,
         membership: Membership,
+        days: Optional[int] = None,
         db_alias: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Quote/validate a post-expiry REACTIVATION (Universal Package Expiry policy):
-        a flat tax-inclusive fee reactivates an EXPIRED package (with remaining entitlement)
-        for one reactivation period (default 90 days), repeatable for each subsequent period,
-        only within the reactivation window (default 1 year) measured from the ORIGINAL expiry.
-        Separate mechanism from the per-day ₹/day extension.
+        reactivates an EXPIRED package (with remaining entitlement), only within the reactivation
+        window (default 1 year) measured from the ORIGINAL expiry.
+
+        Pricing: a base reactivation fee (reactivation_fee, e.g. ₹999) PLUS a selectable number of
+        days at the per-day rate (extension_per_day_fee, e.g. ₹50/day) — total = base + rate*days,
+        and validity is extended to today + days. When `days` is not supplied (legacy/mobile
+        callers), it falls back to the flat base fee for the fixed reactivation_period_days.
         """
         alias = db_alias or get_current_tenant_db_alias() or 'default'
         config = cls.get_policy_config(membership.organization, db_alias=alias)
         today = timezone.now().date()
         is_expired = (membership.status == 'EXPIRED' or (membership.end_date and membership.end_date < today))
-        fee = Decimal(str(config.reactivation_fee or '0.00'))
-        period = int(config.reactivation_period_days or 90)
+        base_fee = Decimal(str(config.reactivation_fee or '0.00'))
+        per_day = Decimal(str(getattr(config, 'extension_per_day_fee', 0) or '0.00'))
+        if days is not None:
+            period = max(1, int(days))
+            fee_per_day = per_day
+            fee = base_fee + (per_day * Decimal(period))
+        else:
+            period = int(config.reactivation_period_days or 90)
+            fee_per_day = Decimal('0.00')
+            fee = base_fee
         window_days = int(getattr(config, 'reactivation_window_days', 365) or 365)
         anchor = membership.original_end_date or membership.end_date
         reactivation_count = MembershipExtension.objects.using(alias).filter(
@@ -1713,6 +1725,9 @@ class MembershipLifecycleService:
             'original_end_date': anchor.isoformat() if anchor else None,
             'window_end_date': window_end.isoformat() if window_end else None,
             'fee': str(fee),
+            'base_fee': str(base_fee),
+            'fee_per_day': str(fee_per_day),
+            'days': period,
             'period_days': period,
             'window_days': window_days,
             'reactivation_count': reactivation_count,
@@ -1743,16 +1758,18 @@ class MembershipLifecycleService:
     def reactivate_membership(
         cls,
         membership: Membership,
+        days: Optional[int] = None,
         reason_text: Optional[str] = None,
         approved_by_user: Optional[TenantUser] = None,
         db_alias: Optional[str] = None,
     ) -> Tuple[Membership, MembershipExtension]:
         """
-        Apply a paid post-expiry reactivation: shift end date to today + reactivation period,
+        Apply a paid post-expiry reactivation: shift end date to today + selected days,
         set status ACTIVE, extend entitlement validity, and record append-only history.
+        Total fee = base reactivation fee + per-day rate * days (see calculate_reactivation).
         """
         alias = db_alias or get_current_tenant_db_alias() or 'default'
-        calc = cls.calculate_reactivation(membership, db_alias=alias)
+        calc = cls.calculate_reactivation(membership, days=days, db_alias=alias)
         if not calc.get('can_reactivate'):
             raise ValidationError(calc.get('error') or "Cannot reactivate membership.")
 
@@ -1760,6 +1777,8 @@ class MembershipLifecycleService:
         old_status = membership.status
         period = int(calc['period_days'])
         fee = Decimal(calc['fee'])
+        base_fee = Decimal(calc.get('base_fee') or '0.00')
+        fee_per_day = Decimal(calc.get('fee_per_day') or '0.00')
         new_end = date.fromisoformat(calc['new_end_date'])
         rem = calc.get('remaining_sessions')
         rem_sessions = Decimal('999999') if rem == 'Unlimited' else Decimal(str(rem or '0'))
@@ -1778,8 +1797,8 @@ class MembershipLifecycleService:
             membership=membership,
             kind='REACTIVATION',
             days=period,
-            fee_per_day=Decimal('0.00'),
-            activation_fee=Decimal('0.00'),
+            fee_per_day=fee_per_day,
+            activation_fee=base_fee,
             total_fee=fee,
             was_expired=True,
             sessions_remaining_at_extension=rem_sessions,

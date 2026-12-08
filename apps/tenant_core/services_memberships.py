@@ -1721,8 +1721,9 @@ class MembershipLifecycleService:
         is_expired = (membership.status == 'EXPIRED' or (membership.end_date and membership.end_date < today))
         base_fee = Decimal(str(config.reactivation_fee or '0.00'))
         per_day = Decimal(str(getattr(config, 'extension_per_day_fee', 0) or '0.00'))
+        max_days = int(config.reactivation_period_days or 90)
         if days is not None:
-            period = max(1, int(days))
+            period = max(1, min(int(days), max_days))
             fee_per_day = per_day
             fee = base_fee + (per_day * Decimal(period))
         else:
@@ -1747,6 +1748,7 @@ class MembershipLifecycleService:
             'base_fee': str(base_fee),
             'fee_per_day': str(fee_per_day),
             'days': period,
+            'max_days': max_days,
             'period_days': period,
             'window_days': window_days,
             'reactivation_count': reactivation_count,

@@ -271,6 +271,86 @@ def _dispatch_whatsapp_otp(phone: str, otp_code: str) -> dict:
         return {'dispatched': False, 'error': str(exc)}
 
 
+# ---------------------------------------------------------------------------
+# Email OTP (fallback for members who do not get the WhatsApp message, e.g. foreign numbers)
+# ---------------------------------------------------------------------------
+EMAIL_REGEX = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+_PLACEHOLDER_EMAIL_MARKERS = ('@sweatfit.local', '@member.sweat.local', '@test.com')
+
+
+def _is_real_email(email) -> bool:
+    e = str(email or '').strip().lower()
+    return bool(e) and bool(EMAIL_REGEX.match(e)) and not any(m in e for m in _PLACEHOLDER_EMAIL_MARKERS)
+
+
+def _mask_email(email: str) -> str:
+    try:
+        local, domain = str(email).split('@', 1)
+        keep = local[:2] if len(local) > 2 else local[:1]
+        return f"{keep}{'*' * max(len(local) - len(keep), 3)}@{domain}"
+    except Exception:
+        return ''
+
+
+def _find_user_by_email(alias: str, email: str):
+    """Active, login-allowed account with this (real) email; prefers accounts with a phone and recent logins."""
+    from apps.tenant_core.models_users import TenantUser
+    return (
+        TenantUser.objects.using(alias)
+        .filter(email__iexact=str(email).strip(), status='ACTIVE', is_login_allowed=True)
+        .exclude(phone__isnull=True).exclude(phone='')
+        .order_by(models.F('last_login_at').desc(nulls_last=True), '-created_at')
+        .first()
+    )
+
+
+def _find_real_email_for_phone(alias: str, phone: str) -> str:
+    """Real (non-placeholder) email of the active account holding this phone, or ''."""
+    from apps.tenant_core.models_users import TenantUser
+    digits = re.sub(r'\D', '', str(phone or ''))
+    if len(digits) < 8:
+        return ''
+    q = models.Q(phone=phone) | models.Q(phone=digits) | models.Q(phone=f'+{digits}')
+    if len(digits) >= 10:
+        q |= models.Q(phone__endswith=digits[-10:])
+    qs = (
+        TenantUser.objects.using(alias)
+        .filter(q, status='ACTIVE', is_login_allowed=True)
+        .exclude(email__isnull=True).exclude(email='')
+        .order_by(models.F('last_login_at').desc(nulls_last=True), '-created_at')
+    )
+    for u in qs[:5]:
+        if _is_real_email(u.email):
+            return u.email.strip()
+    return ''
+
+
+def _dispatch_email_otp(email: str, otp_code: str) -> dict:
+    """Sends the login OTP by email using the configured SMTP account."""
+    from django.core.mail import send_mail, get_connection
+    subject = f'{otp_code} is your SWEAT login code'
+    body = (
+        f'Your SWEAT login code is {otp_code}.\n\n'
+        'It is valid for 5 minutes. Do not share this code with anyone.\n\n'
+        'If you did not try to sign in, you can ignore this email.\n\n'
+        '- Team SWEAT'
+    )
+    try:
+        sent = send_mail(
+            subject,
+            body,
+            getattr(settings, 'DEFAULT_FROM_EMAIL', None),
+            [email],
+            fail_silently=False,
+            connection=get_connection(timeout=10),
+        )
+        logger.info("[EMAIL OTP] Sent to %s (result %s)", _mask_email(email), sent)
+        return {'dispatched': bool(sent)}
+    except Exception as exc:
+        logger.exception("[EMAIL OTP] Failed to send to %s: %s", _mask_email(email), exc)
+        return {'dispatched': False, 'error': str(exc)}
+
+
 class SendOTPView(APIView):
     """
     POST /api/v1/auth/otp/send/
@@ -280,6 +360,33 @@ class SendOTPView(APIView):
 
     def post(self, request):
         raw_phone = request.data.get('phone') or request.data.get('mobile') or request.data.get('identifier')
+        email_login = None
+        if raw_phone and '@' in str(raw_phone):
+            # Login with email: the code is emailed and keyed to the account's phone,
+            # so verify works with either the email or the phone.
+            email_login = str(raw_phone).strip().lower()
+            if not _is_real_email(email_login):
+                return Response(
+                    {'success': False, 'error': 'Please enter a valid email address.', 'code': 'INVALID_EMAIL'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            e_alias, e_tenant = _resolve_tenant_and_db(request)
+            if not e_alias or not e_tenant:
+                return Response(
+                    {'success': False, 'error': 'Studio tenant service is temporarily unavailable.', 'code': 'TENANT_UNAVAILABLE'},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+            e_user = _find_user_by_email(e_alias, email_login)
+            if not e_user:
+                return Response(
+                    {
+                        'success': False,
+                        'error': 'No account found with this email. Please sign in with your mobile number or contact the studio.',
+                        'code': 'EMAIL_NOT_REGISTERED',
+                    },
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            raw_phone = e_user.phone
         phone = normalize_phone(raw_phone)
 
         if not phone or not PHONE_REGEX.match(phone):
@@ -360,20 +467,54 @@ class SendOTPView(APIView):
             _skip_real_send = False
 
         # Dispatch genuine WhatsApp message via Gupshup BpcUAT (unless suppressed for a test target)
+        email_result = {'dispatched': False}
+        email_target = ''
         if _skip_real_send:
             logger.info("[OTP SUPPRESS] Real send skipped for test target %s (static fallback OTP active)", phone)
             dispatch_result = {'dispatched': False, 'suppressed': True}
+        elif email_login:
+            dispatch_result = {'dispatched': False, 'skipped': 'EMAIL_LOGIN'}
+            email_target = email_login
+            email_result = _dispatch_email_otp(email_target, otp_code)
         else:
             dispatch_result = _dispatch_whatsapp_otp(phone, otp_code)
+            # Email fallback: WhatsApp failed, or a non-Indian number (WhatsApp delivery abroad is unreliable)
+            if not dispatch_result.get('dispatched') or not phone.startswith('+91'):
+                try:
+                    f_alias, _f_tenant = _resolve_tenant_and_db(request)
+                    email_target = _find_real_email_for_phone(f_alias, phone) if f_alias else ''
+                except Exception as exc:
+                    logger.warning("[EMAIL OTP] Fallback email lookup failed for %s: %s", phone, exc)
+                    email_target = ''
+                if email_target:
+                    email_result = _dispatch_email_otp(email_target, otp_code)
+
+        wa_ok = bool(dispatch_result.get('dispatched'))
+        email_ok = bool(email_result.get('dispatched'))
+        masked = _mask_email(email_target) if email_ok else ''
+        if wa_ok and email_ok:
+            message = f'OTP sent to your WhatsApp and to your email {masked}.'
+        elif email_ok:
+            message = f'OTP sent to your email {masked}.'
+        elif wa_ok:
+            message = 'OTP sent successfully to your WhatsApp.'
+        elif email_login:
+            message = 'We could not send the email right now. Please try again in a minute.'
+        else:
+            message = 'OTP generated successfully.'
 
         response_data = {
             'success': True,
-            'message': 'OTP sent successfully to your WhatsApp.' if dispatch_result.get('dispatched') else 'OTP generated successfully.',
-            'phone': phone,
+            'message': message,
+            'phone': phone if not email_login else '',
             'org_code': tenant_slug,
             'retry_after_seconds': 60,
-            'whatsapp_dispatched': dispatch_result.get('dispatched', False),
+            'whatsapp_dispatched': wa_ok,
+            'email_dispatched': email_ok,
+            'channel': 'EMAIL' if (email_ok and not wa_ok) else ('WHATSAPP+EMAIL' if (email_ok and wa_ok) else 'WHATSAPP'),
         }
+        if masked:
+            response_data['email_masked'] = masked
         if dispatch_result.get('message_id'):
             response_data['whatsapp_message_id'] = dispatch_result.get('message_id')
 
@@ -394,6 +535,19 @@ class VerifyOTPView(APIView):
     def post(self, request):
         raw_phone = request.data.get('phone') or request.data.get('mobile') or request.data.get('identifier')
         otp_input = str(request.data.get('otp') or '').strip()
+        pinned_user_id = None
+        if raw_phone and '@' in str(raw_phone):
+            # Login with email: map to the account's phone (the OTP is keyed to it) and pin that account.
+            v_email = str(raw_phone).strip().lower()
+            v_alias, v_tenant = _resolve_tenant_and_db(request)
+            v_user = _find_user_by_email(v_alias, v_email) if (v_alias and v_tenant and _is_real_email(v_email)) else None
+            if not v_user:
+                return Response(
+                    {'success': False, 'error': 'No account found with this email.', 'code': 'EMAIL_NOT_REGISTERED'},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            pinned_user_id = v_user.pk
+            raw_phone = v_user.phone
         phone = normalize_phone(raw_phone)
 
         if not phone:
@@ -648,6 +802,8 @@ class VerifyOTPView(APIView):
             .select_related('home_branch')
             .first()
         )
+        if pinned_user_id:
+            user = TenantUser.objects.using(alias).select_related('home_branch').filter(pk=pinned_user_id).first() or user
 
         from apps.tenant_core.models_org import Organization, Branch
         org = Organization.objects.using(alias).first()

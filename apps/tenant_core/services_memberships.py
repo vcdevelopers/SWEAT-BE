@@ -2123,9 +2123,13 @@ class MembershipLifecycleService:
         actor_user: Optional[TenantUser] = None,
         db_alias: Optional[str] = None,
         entitlement_id: Optional[str] = None,
+        adjust_target: str = 'ALLOWANCE',
     ) -> MembershipEntitlementLedger:
         """
         Staff controlled adjustment of entitlement units with immutable ledger entry and balance_after.
+        units_delta is always the change in the member's REMAINING balance (+ gives sessions, - takes).
+        adjust_target='ALLOWANCE' changes the package total (allocated_units);
+        adjust_target='CONSUMPTION' changes only the used count (consumed_units) and keeps the total.
         """
         from django.db.models import Q
         alias = db_alias or get_current_tenant_db_alias() or 'default'
@@ -2197,7 +2201,24 @@ class MembershipLifecycleService:
                     status='ACTIVE',
                 )
 
-            if units_delta >= Decimal('0.00'):
+            if str(adjust_target or '').upper() == 'CONSUMPTION':
+                used = ent.consumed_units or Decimal('0.00')
+                new_used = used - units_delta
+                if new_used < Decimal('0.00'):
+                    raise ValidationError(
+                        f"Cannot give back {abs(units_delta)} session(s): only {used} session(s) are marked as used."
+                    )
+                if not ent.is_unlimited and ent.allocated_units is not None and new_used > ent.allocated_units:
+                    raise ValidationError(
+                        f"Cannot mark {abs(units_delta)} session(s) as used: only {ent.allocated_units - used} session(s) left."
+                    )
+                ent.consumed_units = new_used
+                if not ent.is_unlimited and ent.allocated_units is not None:
+                    if new_used >= ent.allocated_units:
+                        ent.status = 'EXHAUSTED'
+                    elif ent.status == 'EXHAUSTED':
+                        ent.status = 'ACTIVE'
+            elif units_delta >= Decimal('0.00'):
                 ent.allocated_units = (ent.allocated_units or Decimal('0.00')) + units_delta
                 if ent.status == 'EXHAUSTED':
                     ent.status = 'ACTIVE'

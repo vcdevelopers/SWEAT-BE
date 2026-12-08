@@ -4794,6 +4794,9 @@ class MemberViewSet(viewsets.ViewSet):
 
         reason_code = request.data.get('reason_code', 'STAFF_ADJUSTMENT')
         idempotency_key = request.data.get('idempotency_key') or request.headers.get('Idempotency-Key')
+        adjust_target = str(request.data.get('adjust_target') or 'ALLOWANCE').upper()
+        if adjust_target not in ('ALLOWANCE', 'CONSUMPTION'):
+            return Response({'error': 'adjust_target must be ALLOWANCE or CONSUMPTION.'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Idempotency check: retrying must not apply the adjustment twice
         if idempotency_key:
@@ -4839,6 +4842,7 @@ class MemberViewSet(viewsets.ViewSet):
                     reason_text=reason_text,
                     actor_user=request.user,
                     db_alias=alias,
+                    adjust_target=adjust_target,
                 )
                 record_business_audit(
                     organization=org,

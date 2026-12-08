@@ -97,6 +97,15 @@ class MobileMembershipHistoryView(APIView):
             total_disp = int(total) if total == int(total) else total
             used_disp = int(used) if used == int(used) else used
             rem_disp = int(rem) if rem == int(rem) else rem
+            # Expired package: reactivation eligibility + pricing for the app (null when not expired)
+            _is_exp = m.status == 'EXPIRED' or bool(m.end_date and m.end_date < today)
+            _react = None
+            if _is_exp and m.status not in ('CANCELLED', 'TERMINATED', 'REFUNDED'):
+                try:
+                    from .services_memberships import MembershipLifecycleService
+                    _react = MembershipLifecycleService.reactivation_info_for_app(m, db_alias=alias)
+                except Exception:
+                    _react = None
             inv = _invoice_for_order(alias, getattr(m, 'source_order', None))
             invoice_url = None
             invoice_number = None
@@ -121,6 +130,8 @@ class MobileMembershipHistoryView(APIView):
                 'branch_name': getattr(m.home_branch, 'name', '') if getattr(m, 'home_branch', None) else '',
                 'invoice_number': invoice_number,
                 'invoice_url': invoice_url,
+                'is_expired': _is_exp,
+                'reactivation': _react,
             })
         return Response({'history': out, 'count': len(out)}, status=status.HTTP_200_OK)
 

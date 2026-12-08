@@ -1729,6 +1729,34 @@ class MembershipLifecycleService:
         return membership, extension
 
     @classmethod
+    def reactivation_info_for_app(cls, membership: Membership, days: Optional[int] = None,
+                                  db_alias: Optional[str] = None) -> Dict[str, Any]:
+        """Reactivation block for the member app: eligibility, pricing (base fee + per-day x days)
+        and a quote for `days` (default 30, capped to max_days). Total = reactivation_fee + fee_per_day * days."""
+        alias = db_alias or get_current_tenant_db_alias() or 'default'
+        config = cls.get_policy_config(membership.organization, db_alias=alias)
+        max_days = int(config.reactivation_period_days or 90)
+        q_days = max(1, min(int(days) if days else min(30, max_days), max_days))
+        calc = cls.calculate_reactivation(membership, days=q_days, db_alias=alias)
+        rem = calc.get('remaining_sessions')
+        return {
+            'can_reactivate': bool(calc.get('can_reactivate')),
+            'reason': None if calc.get('can_reactivate') else calc.get('error'),
+            'is_expired': bool(calc.get('is_expired')),
+            'reactivation_fee': float(calc.get('base_fee') or 0),
+            'fee_per_day': float(calc.get('fee_per_day') or 0),
+            'min_days': 1,
+            'max_days': max_days,
+            'days': q_days,
+            'total_amount': float(calc.get('fee') or 0),
+            'tax_inclusive': bool(getattr(config, 'charges_tax_inclusive', True)),
+            'new_end_date': calc.get('new_end_date'),
+            'window_end_date': calc.get('window_end_date'),
+            'remaining_sessions': rem,
+            'reactivation_count': calc.get('reactivation_count', 0),
+        }
+
+    @classmethod
     def calculate_reactivation(
         cls,
         membership: Membership,

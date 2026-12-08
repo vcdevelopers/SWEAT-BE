@@ -4928,8 +4928,10 @@ class MobileCheckoutVerifyView(APIView):
                     if not m_to_react:
                         m_to_react = Membership.objects.using(alias).filter(user_profile=profile).order_by('-created_at').first()
                     if m_to_react:
+                        _r_days = meta.get('days')
                         membership, _ = MembershipLifecycleService.reactivate_membership(
                             membership=m_to_react,
+                            days=int(_r_days) if _r_days else None,
                             reason_text=f"Self-service post-expiry reactivation (Order {order.order_number})",
                             approved_by_user=user,
                             db_alias=alias,
@@ -6624,6 +6626,11 @@ class MobileMembershipActionsView(APIView):
         except Exception as _re:
             logger.warning("reactivation quote failed: %s", _re)
             react_calc = {'can_reactivate': False}
+        try:
+            react_info = MembershipLifecycleService.reactivation_info_for_app(active_m, db_alias=alias)
+        except Exception as _ri:
+            logger.warning("reactivation info failed: %s", _ri)
+            react_info = {}
         reactivation_options = {
             'enabled': bool(react_calc.get('can_reactivate')),
             'can_reactivate': bool(react_calc.get('can_reactivate')),
@@ -6636,7 +6643,20 @@ class MobileMembershipActionsView(APIView):
             'new_end_date': react_calc.get('new_end_date'),
             'reactivation_count': react_calc.get('reactivation_count', 0),
             'reason': react_calc.get('error'),
-            'policy_note': f'Reactivate your expired package for ₹{float(pol_cfg.reactivation_fee or 999):.0f} (inclusive of taxes) to get {int(pol_cfg.reactivation_period_days or 90)} more days and use your remaining sessions.',
+            # Days-based pricing: total = reactivation_fee + fee_per_day * days (min_days..max_days)
+            'membership_id': str(active_m.id),
+            'reactivation_fee': react_info.get('reactivation_fee'),
+            'fee_per_day': react_info.get('fee_per_day'),
+            'min_days': react_info.get('min_days', 1),
+            'max_days': react_info.get('max_days'),
+            'default_days': react_info.get('days'),
+            'default_total_amount': react_info.get('total_amount'),
+            'remaining_sessions': react_info.get('remaining_sessions'),
+            'policy_note': (
+                f"Reactivate your expired package: one-time ₹{react_info.get('reactivation_fee', 0):.0f} + "
+                f"₹{react_info.get('fee_per_day', 0):.0f}/day for the days you choose (up to {react_info.get('max_days', 90)} days), inclusive of taxes."
+                if react_info else ''
+            ),
         }
         return Response({
             'has_membership': True,
@@ -7547,6 +7567,27 @@ class MobileMembershipReactivationView(APIView):
     """
     permission_classes = [IsAuthenticated]
 
+    def get(self, request):
+        """GET ?membership_id=&days= -> price quote (reactivation_fee + fee_per_day * days)."""
+        user = request.user
+        alias, _ = _resolve_mobile_tenant_and_db(request)
+        if not alias:
+            alias = getattr(user._state, 'db', None) or get_tenant_db_alias() or 'default'
+        profile = _get_or_create_user_profile(user, alias)
+        from .models_memberships import Membership
+        from .services_memberships import MembershipLifecycleService
+        qs = Membership.objects.using(alias).filter(user_profile=profile)
+        m_id = request.query_params.get('membership_id')
+        membership = qs.filter(id=m_id).first() if m_id else qs.order_by('-created_at').first()
+        if not membership:
+            return Response({'detail': 'No membership found.'}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            days = int(request.query_params.get('days')) if request.query_params.get('days') else None
+        except (TypeError, ValueError):
+            return Response({'detail': 'days must be a number.'}, status=status.HTTP_400_BAD_REQUEST)
+        info = MembershipLifecycleService.reactivation_info_for_app(membership, days=days, db_alias=alias)
+        return Response({'membership_id': str(membership.id), **info}, status=status.HTTP_200_OK)
+
     def post(self, request):
         user = request.user
         alias, _ = _resolve_mobile_tenant_and_db(request)
@@ -7580,7 +7621,20 @@ class MobileMembershipReactivationView(APIView):
         if not membership:
             return Response({'detail': 'No membership found to reactivate.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        calc = MembershipLifecycleService.calculate_reactivation(membership, db_alias=alias)
+        req_days = request.data.get('days')
+        if req_days not in (None, ''):
+            try:
+                req_days = int(req_days)
+            except (TypeError, ValueError):
+                return Response({'detail': 'days must be a number.'}, status=status.HTTP_400_BAD_REQUEST)
+            _pc = MembershipLifecycleService.get_policy_config(membership.organization, db_alias=alias)
+            _max = int(_pc.reactivation_period_days or 90)
+            if req_days < 1 or req_days > _max:
+                return Response({'detail': f'Please choose between 1 and {_max} days.', 'code': 'INVALID_DAYS'},
+                                status=status.HTTP_400_BAD_REQUEST)
+        else:
+            req_days = None  # legacy app build: flat fee for the fixed period
+        calc = MembershipLifecycleService.calculate_reactivation(membership, days=req_days, db_alias=alias)
         if not calc.get('can_reactivate'):
             return Response({
                 'detail': calc.get('error') or 'This package cannot be reactivated.',
@@ -7606,6 +7660,7 @@ class MobileMembershipReactivationView(APIView):
             'action_type': 'MEMBERSHIP_REACTIVATION',
             'membership_id': str(membership.id),
             'period_days': period,
+            'days': req_days,
             'reason': (request.data.get('reason') or 'Self-service post-expiry reactivation').strip(),
         }
 
@@ -7669,6 +7724,9 @@ class MobileMembershipReactivationView(APIView):
             'currency': order.currency,
             'razorpay_key_id': key_id,
             'period_days': period,
+            'days': period,
+            'reactivation_fee': float(calc.get('base_fee') or 0),
+            'fee_per_day': float(calc.get('fee_per_day') or 0),
             'new_end_date': calc.get('new_end_date'),
             'reactivation_count': calc.get('reactivation_count'),
             'window_end_date': calc.get('window_end_date'),

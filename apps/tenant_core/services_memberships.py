@@ -1813,8 +1813,10 @@ class MembershipLifecycleService:
         reason_text: Optional[str] = None,
         approved_by_user: Optional[TenantUser] = None,
         db_alias: Optional[str] = None,
+        complimentary: bool = False,
     ) -> Tuple[Membership, MembershipExtension]:
         """
+        complimentary=True reactivates free of charge (fee recorded as 0).
         Apply a paid post-expiry reactivation: shift end date to today + selected days,
         set status ACTIVE, extend entitlement validity, and record append-only history.
         Total fee = base reactivation fee + per-day rate * days (see calculate_reactivation).
@@ -1830,6 +1832,8 @@ class MembershipLifecycleService:
         fee = Decimal(calc['fee'])
         base_fee = Decimal(calc.get('base_fee') or '0.00')
         fee_per_day = Decimal(calc.get('fee_per_day') or '0.00')
+        if complimentary:
+            fee = base_fee = fee_per_day = Decimal('0.00')
         new_end = date.fromisoformat(calc['new_end_date'])
         rem = calc.get('remaining_sessions')
         rem_sessions = Decimal('999999') if rem == 'Unlimited' else Decimal(str(rem or '0'))

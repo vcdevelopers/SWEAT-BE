@@ -339,13 +339,77 @@ class MembershipViewSet(viewsets.ModelViewSet):
         reason = (request.data.get('reason_text') or request.data.get('reason') or 'Admin post-expiry reactivation').strip()
         _raw_days = request.data.get('days')
         days = int(_raw_days) if (_raw_days not in (None, '')) else None
+        # payment_mode: ONLINE -> Razorpay payment link, reactivation applies once paid (webhook or
+        # 10-min reconciler); COMPLIMENTARY -> applied now, free, reason required.
+        # Not sent (older callers) -> applied now at the quoted fee, as before.
+        payment_mode = str(request.data.get('payment_mode') or '').upper() or None
+        if payment_mode not in (None, 'ONLINE', 'COMPLIMENTARY'):
+            return Response({'error': 'payment_mode must be ONLINE or COMPLIMENTARY.'}, status=status.HTTP_400_BAD_REQUEST)
+        raw_reason = (request.data.get('reason_text') or request.data.get('reason') or '').strip()
+        if payment_mode == 'COMPLIMENTARY' and not raw_reason:
+            return Response({'error': 'Reason is required for a complimentary reactivation.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if payment_mode == 'ONLINE':
+            calc = MembershipLifecycleService.calculate_reactivation(membership, days=days, db_alias=db)
+            if not calc.get('can_reactivate'):
+                return Response({'error': calc.get('error') or 'Cannot reactivate membership.'}, status=status.HTTP_400_BAD_REQUEST)
+            fee = Decimal(str(calc.get('fee') or '0'))
+            if fee > Decimal('0.00'):
+                import json as _json
+                from .services_commerce import CommerceService
+                period = int(calc.get('days') or calc.get('period_days') or 0)
+                branch = membership.home_branch or membership.purchase_branch
+                with transaction.atomic(using=db):
+                    order = Order.objects.using(db).create(
+                        branch=branch,
+                        user_profile=membership.user_profile,
+                        sold_by_user=request.user,
+                        order_number=f"REA-{uuid.uuid4().hex[:8].upper()}",
+                        order_type='REACTIVATION',
+                        source='FRONT_DESK',
+                        status='PENDING_PAYMENT',
+                        subtotal=fee,
+                        discount_amount=Decimal('0.00'),
+                        tax_amount=Decimal('0.00'),
+                        total_amount=fee,
+                        currency='INR',
+                        notes=_json.dumps({'kind': 'REACTIVATION', 'membership_id': str(membership.id),
+                                           'days': period, 'reason': reason}),
+                    )
+                    OrderItem.objects.using(db).create(
+                        order=order,
+                        item_type='PACKAGE',
+                        item_name_snapshot=f"Package Reactivation: {period} Days",
+                        quantity=Decimal('1.00'),
+                        unit_price_snapshot=fee,
+                        tax_percent_snapshot=Decimal('0.000'),
+                        tax_amount=Decimal('0.00'),
+                        total_amount=fee,
+                    )
+                link = CommerceService.create_payment_link(order_id=str(order.id), expiry_hours=48, actor=request.user, db_alias=db)
+                if not str(getattr(link, 'external_reference', '') or '').startswith('plink_'):
+                    order.status = 'CANCELLED'
+                    order.save(using=db, update_fields=['status', 'updated_at'])
+                    return Response({'error': 'Could not create the Razorpay payment link. Please try again.'}, status=status.HTTP_502_BAD_GATEWAY)
+                return Response({
+                    'success': True,
+                    'status': 'PAYMENT_LINK_GENERATED',
+                    'message': f"Payment link created for reactivation ({period} days, ₹{fee}). The package is reactivated as soon as it is paid.",
+                    'payment_url': link.payment_url,
+                    'order_id': str(order.id),
+                    'order_number': order.order_number,
+                    'amount': str(fee),
+                    'days': period,
+                }, status=status.HTTP_201_CREATED)
+
         try:
             updated_membership, extension = MembershipLifecycleService.reactivate_membership(
                 membership=membership,
                 days=days,
-                reason_text=reason,
+                reason_text=(f"[Complimentary] {raw_reason}" if payment_mode == 'COMPLIMENTARY' else reason),
                 approved_by_user=request.user,
                 db_alias=db,
+                complimentary=(payment_mode == 'COMPLIMENTARY'),
             )
             return Response({
                 'membership': MembershipSerializer(updated_membership).data,

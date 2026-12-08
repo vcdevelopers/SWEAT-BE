@@ -721,6 +721,45 @@ class RazorpayPaymentFinalizerService:
                     'end_date': _em.end_date.isoformat() if (_em and _em.end_date) else None,
                 }
 
+            # REACTIVATION orders (CRM "Reactivate" paid online): apply the reactivation for the days
+            # stored on the order. Idempotent via the order number in the extension reason. A failure
+            # (e.g. window closed) is logged and reported, never rolls back the recorded payment.
+            if order.order_type == 'REACTIVATION':
+                from .models_memberships import MembershipExtension as _RExt
+                import json as _json
+                try:
+                    _rmeta = _json.loads(order.notes) if order.notes else {}
+                except Exception:
+                    _rmeta = {}
+                _rm = Membership.objects.using(alias).filter(id=_rmeta.get('membership_id')).first() if _rmeta.get('membership_id') else None
+                _ralready = _RExt.objects.using(alias).filter(kind='REACTIVATION', reason_text__contains=order.order_number).exists()
+                _rapplied, _rerror = False, None
+                if _rm and not _ralready:
+                    try:
+                        with transaction.atomic(using=alias):
+                            MembershipLifecycleService.reactivate_membership(
+                                membership=_rm,
+                                days=int(_rmeta.get('days') or 0) or None,
+                                reason_text=f"Reactivation paid online via Razorpay (Order {order.order_number}). {_rmeta.get('reason') or ''}".strip(),
+                                approved_by_user=actor_user,
+                                db_alias=alias,
+                            )
+                        _rapplied = True
+                        _rm.refresh_from_db(using=alias)
+                    except Exception as _rex:
+                        _rerror = str(_rex)
+                        logger.error("Paid REACTIVATION order %s could not be applied: %s", order.order_number, _rex)
+                elif not _rm:
+                    _rerror = 'Membership for this reactivation order was not found.'
+                    logger.error("Paid REACTIVATION order %s has no membership_id in notes", order.order_number)
+                return {
+                    'status': 'PAID', 'order_id': str(order.id), 'order_number': order.order_number,
+                    'order_type': order.order_type, 'reactivation_applied': _rapplied,
+                    'already_applied': _ralready, 'error': _rerror,
+                    'membership_id': str(_rm.id) if _rm else None,
+                    'end_date': _rm.end_date.isoformat() if (_rm and _rm.end_date) else None,
+                }
+
             # Activate membership if not active
             membership = existing_membership
             if not membership:

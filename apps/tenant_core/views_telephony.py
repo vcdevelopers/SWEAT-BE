@@ -922,12 +922,14 @@ class CallDispositionView(APIView):
 
             # Robust session lookup (supports UUID id, provider_attempt_id, and latest agent call fallback)
             session = None
+            val = None
             import uuid
             try:
                 val = uuid.UUID(str(session_id))
-                session = CallSession.objects.filter(id=val).first()
-            except (ValueError, TypeError, Exception):
+            except (ValueError, TypeError):
                 pass
+            else:
+                session = CallSession.objects.filter(id=val).first()
 
             if not session:
                 session = CallSession.objects.filter(provider_attempt_id=session_id).first()
@@ -1736,19 +1738,48 @@ class AgentWebRTCCredentialsView(APIView):
     """
     permission_classes = [permissions.IsAuthenticated]
 
+    # Align with frontend canAccessTelephony() + legacy CRM lead/comm permissions.
+    _ALLOWED_RBAC_PERMISSIONS = (
+        ('crm', None, 'crm.telephony.access'),
+        ('crm', None, 'crm.calling.access'),
+        ('crm', None, 'crm.ai-calling.view'),
+        ('crm', 'leads', 'crm.leads.view'),
+        ('crm', 'leads', 'crm.leads.edit'),
+        ('crm', 'communications', 'crm.communications.send'),
+    )
+
     def get(self, request):
-        # RBAC Check: Ensure user has Sales/CRM permission or is Admin
         from apps.tenant_core.rbac_engine import RBACAuthorizationEngine
-        allowed, reason, check_code = RBACAuthorizationEngine.evaluate(
-            user=request.user,
-            required_module='crm',
-            required_submodule='leads',
-            required_permission='crm.leads.view',
-            request=request,
-        )
-        if not allowed and not getattr(request.user, 'is_superuser', False) and not getattr(request.user, 'is_staff', False):
+
+        is_admin = bool(getattr(request.user, 'is_superuser', False) or getattr(request.user, 'is_staff', False))
+        allowed = is_admin
+        last_reason = ''
+        last_code = ''
+
+        if not allowed:
+            for req_module, req_submodule, req_perm in self._ALLOWED_RBAC_PERMISSIONS:
+                ok, reason, check_code = RBACAuthorizationEngine.evaluate(
+                    user=request.user,
+                    required_module=req_module,
+                    required_submodule=req_submodule,
+                    required_permission=req_perm,
+                    request=request,
+                )
+                if ok:
+                    allowed = True
+                    break
+                last_reason = reason
+                last_code = check_code
+
+        if not allowed:
+            logger.warning(
+                "WebRTC credentials denied for user %s (%s): %s",
+                getattr(request.user, "email", getattr(request.user, "id", "unknown")),
+                last_code,
+                last_reason,
+            )
             return Response(
-                {'error': 'User is not authorized for sales telephony. Sales/CRM permission required.'},
+                {'error': 'User is not authorized for sales telephony. Telephony or Sales/CRM permission required.'},
                 status=status.HTTP_403_FORBIDDEN
             )
 

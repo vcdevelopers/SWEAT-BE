@@ -203,8 +203,9 @@ class VobizVoiceAdapter(BaseCommunicationAdapter):
             'username': username,
             'password': password,
         }
-        if alias:
-            payload['alias'] = alias[:100]
+        clean_alias = (alias or '').strip()[:50]
+        if clean_alias:
+            payload['alias'] = clean_alias
         if application_id:
             payload['application'] = application_id
 

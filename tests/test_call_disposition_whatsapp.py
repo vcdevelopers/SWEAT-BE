@@ -222,6 +222,22 @@ class CallDispositionWhatsAppDeliveryTests(TestCase):
         self.assertEqual(activity.outcome, 'FAILED')
         self.assertIn('Recipient phone number is invalid', activity.notes)
 
+    def test_08_non_uuid_session_id_creates_disposition_session(self):
+        """A non-UUID provider session ID should still allow fallback session creation."""
+        session_id = 'provider-attempt-with-non-uuid'
+        self.client.raise_request_exception = False
+
+        response = self.client.post(
+            '/api/v1/tenant/crm/telephony/disposition/',
+            data={'session_id': session_id, 'disposition': 'INTERESTED'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        session = CallSession.objects.get(provider_attempt_id=session_id)
+        self.assertEqual(session.disposition, 'INTERESTED')
+        self.assertEqual(session.sales_rep, self.rep)
+
     def test_04_phone_normalization_adds_91_to_10_digit_indian_numbers(self):
         """10-digit Indian numbers are normalized with 91 country code prefix."""
         adapter = GupshupWhatsAppAdapter()

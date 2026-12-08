@@ -436,7 +436,7 @@ class TelephonyConfigService:
                 created = adapter.create_endpoint(
                     username=candidate,
                     password=ep_password,
-                    alias=f"{display_name} ({user.email})",
+                    alias=f"{display_name} ({user.email})".strip()[:50],
                     application_id=app_id,
                 )
                 if created.get("ok") and created.get("username"):

@@ -823,6 +823,13 @@ class ClassOccurrenceSerializer(serializers.ModelSerializer):
             attrs['occurrence_date'] = start_at.date()
             occ_date = start_at.date()
 
+        # On UPDATE, a capacity field that was not sent keeps its current value (editing a session's
+        # trainer/time must not reset a custom trial/waitlist capacity back to the defaults).
+        if self.instance is not None:
+            for _cap_field in ('capacity', 'trial_capacity', 'waitlist_capacity'):
+                if _cap_field not in attrs or attrs.get(_cap_field) is None:
+                    attrs[_cap_field] = getattr(self.instance, _cap_field)
+
         if tpl:
             if not self.instance and getattr(tpl, 'status', 'ACTIVE') != 'ACTIVE':
                 raise serializers.ValidationError({"class_template": "Cannot schedule an occurrence for an inactive or non-active class template."})
@@ -864,6 +871,10 @@ class ClassOccurrenceSerializer(serializers.ModelSerializer):
                 attrs['trial_capacity'] = 0
             if attrs.get('waitlist_capacity') is None:
                 attrs['waitlist_capacity'] = 0
+
+        _cap, _trial = attrs.get('capacity'), attrs.get('trial_capacity')
+        if _cap is not None and _trial is not None and int(_trial) > int(_cap):
+            raise serializers.ValidationError({"trial_capacity": f"Trial spots ({_trial}) cannot be more than the class capacity ({_cap})."})
 
         if branch and occ_date and start_at and end_at:
             from .services_schedule import BranchScheduleService

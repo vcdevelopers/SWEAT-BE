@@ -5520,6 +5520,17 @@ class MobileOnboardingSubmitView(APIView):
         parq_decision = str(data.get('parq_decision', '')).upper().strip()
         allow_revision = bool(data.get('allow_revision', False))
 
+        # Current memberships still waiting for a PAR-Q (ACTIVE / PENDING / FROZEN, not ended)
+        pending_parq_mems = list(
+            Membership.objects.using(alias)
+            .filter(user_profile=profile, status__in=['ACTIVE', 'PENDING', 'FROZEN'], end_date__gte=timezone.localdate())
+            .exclude(parq_status='COMPLETED')
+        )
+
+        # A member with a package waiting on PAR-Q is filling it in to book: treat as a new assessment
+        if prior_count > 0 and not parq_decision and not allow_revision and pending_parq_mems:
+            parq_decision = 'NEW'
+
         # View-Only Guard: Prevent accidental / silent overwrite from normal member portal viewing flow
         if prior_count > 0 and not parq_decision and not allow_revision:
             return Response({
@@ -5539,12 +5550,14 @@ class MobileOnboardingSubmitView(APIView):
             # Reusing MUST NOT create a duplicate IntakeSubmission record
             target_mem_id = data.get('membership_id')
             if target_mem_id:
-                target_m = Membership.objects.using(alias).filter(id=target_mem_id, user_profile=profile).first()
-                if target_m:
-                    target_m.parq_status = 'COMPLETED'
-                    target_m.parq_submission = prev_sub
-                    target_m.parq_completed_at = prev_sub.submitted_at
-                    target_m.save(using=alias, update_fields=['parq_status', 'parq_submission', 'parq_completed_at', 'updated_at'])
+                targets = list(Membership.objects.using(alias).filter(id=target_mem_id, user_profile=profile))
+            else:
+                targets = pending_parq_mems
+            for target_m in targets:
+                target_m.parq_status = 'COMPLETED'
+                target_m.parq_submission = prev_sub
+                target_m.parq_completed_at = prev_sub.submitted_at
+                target_m.save(using=alias, update_fields=['parq_status', 'parq_submission', 'parq_completed_at', 'updated_at'])
             return Response({
                 'detail': f"Existing PAR-Q from {prev_sub.submitted_at.strftime('%b %d, %Y')} reused successfully. Historical record preserved.",
                 'is_cleared': True,
@@ -5560,6 +5573,15 @@ class MobileOnboardingSubmitView(APIView):
                 len(str(signature_data)) >= 100
             )
         )
+
+        if not has_valid_signature:
+            logger.warning(
+                'PARQ submit without valid signature: user=%s profile=%s decision=%s content_type=%s data_keys=%s file_keys=%s sig_type=%s sig_len=%s sig_head=%r',
+                getattr(user, 'id', None), getattr(profile, 'id', None), parq_decision or '-',
+                request.content_type, sorted(list(data.keys()))[:40] if hasattr(data, 'keys') else type(data).__name__,
+                sorted(list(request.FILES.keys())), type(signature_data).__name__, len(str(signature_data or '')),
+                str(signature_data or '')[:40],
+            )
 
         # OPTION B: EDIT EXISTING PAR-Q (Create audited revision with new signature)
         if parq_decision == 'EDIT' or allow_revision:
@@ -5710,7 +5732,9 @@ class MobileOnboardingSubmitView(APIView):
         submission.save(using=alias, update_fields=['form_snapshot'])
 
         # 4. Authoritatively update member memberships to COMPLETED
-        active_memberships = profile.memberships.filter(status='ACTIVE')
+        active_memberships = Membership.objects.using(alias).filter(
+            user_profile=profile, status__in=['ACTIVE', 'PENDING', 'FROZEN']
+        )
         for mem in active_memberships:
             mem.parq_status = 'COMPLETED'
             mem.parq_completed_at = now

@@ -151,6 +151,12 @@ class MembershipLifecycleService:
                 activated_at=timezone.now(),
             )
 
+            # Member often fills the PAR-Q in the app just before paying: link that recent submission
+            try:
+                link_recent_parq_submission(membership, alias)
+            except Exception:
+                logger.exception('PAR-Q auto-link failed for membership %s', membership.id)
+
             # Snapshot entitlements definition
             entitlements_def_qs = PackageEntitlementDefinition.objects.using(alias).filter(
                 package_version=package_version
@@ -2525,3 +2531,26 @@ class MembershipLifecycleService:
             'expired_entitlements': expired_entitlements,
             'errors': errors,
         }
+
+
+def link_recent_parq_submission(membership, alias, max_age_days=None):
+    """Mark a PENDING membership COMPLETED when the member submitted a PAR-Q recently."""
+    from django.conf import settings as dj_settings
+    from .models_crm import IntakeSubmission
+    if not membership or membership.parq_status == 'COMPLETED' or not membership.user_profile_id:
+        return None
+    days = max_age_days if max_age_days is not None else int(getattr(dj_settings, 'PARQ_AUTO_LINK_DAYS', 30))
+    since = timezone.now() - timedelta(days=days)
+    sub = (
+        IntakeSubmission.objects.using(alias)
+        .filter(user_profile_id=membership.user_profile_id, status='COMPLETED', submitted_at__gte=since)
+        .order_by('-submitted_at')
+        .first()
+    )
+    if not sub:
+        return None
+    membership.parq_status = 'COMPLETED'
+    membership.parq_submission = sub
+    membership.parq_completed_at = sub.submitted_at
+    membership.save(using=alias, update_fields=['parq_status', 'parq_submission', 'parq_completed_at'])
+    return sub

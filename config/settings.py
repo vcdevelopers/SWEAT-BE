@@ -57,6 +57,7 @@ PARTIAL_PAYMENT_ACCESS_ENABLED = os.getenv('PARTIAL_PAYMENT_ACCESS_ENABLED', 'tr
 PARTIAL_PAYMENT_ENTITLEMENT_CAP = int(os.getenv('PARTIAL_PAYMENT_ENTITLEMENT_CAP', '12'))
 # Credit-based packages (CREDIT_WALLET) use several credits per class: separate cap in credits.
 PARTIAL_PAYMENT_CREDIT_CAP = int(os.getenv('PARTIAL_PAYMENT_CREDIT_CAP', '26'))
+PARQ_AUTO_LINK_DAYS = int(os.getenv('PARQ_AUTO_LINK_DAYS', '30'))
 
 if not DEBUG:
     # Production security defaults (enforced when DEBUG is False)

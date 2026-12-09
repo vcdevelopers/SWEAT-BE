@@ -840,3 +840,12 @@ STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
 MEDIA_URL = '/media/'
 MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
 
+
+
+# Branch fallback trainer logins: see and run attendance for ALL classes of their branch,
+# whether or not they are assigned (cover when the assigned trainer is absent or their login fails).
+BRANCH_FALLBACK_TRAINER_CODES = {
+    'TRN-DC95F0': '033b5c3c-0477-4b98-a473-0dd91fdf1bfe',  # Trainer Andheri -> Sweat Andheri West
+    'TRN-2F839C': 'e6a23bd5-cdf7-4fd9-a921-9bc848db4052',  # Trainer Goregoan -> Sweat Goregaon West
+    'TRN-94D5C2': 'cf447d73-a91b-4c0c-95d4-9fcf4844363c',  # Trainer Malad -> Sweat Malad West
+}

@@ -15,6 +15,22 @@ from django.db import transaction
 from django.db.models import Q
 
 
+
+def _fallback_branch_for_trainer(alias, trainer_id):
+    """Branch id if trainer_id (TrainerProfile id or user id) is a configured branch fallback trainer, else None."""
+    from django.conf import settings as _s
+    mapping = getattr(_s, 'BRANCH_FALLBACK_TRAINER_CODES', {}) or {}
+    if not mapping:
+        return None
+    from .models_workforce import TrainerProfile
+    try:
+        code = TrainerProfile.objects.using(alias).filter(
+            Q(id=trainer_id) | Q(employee_profile__user_profile__user_id=trainer_id)
+        ).values_list('trainer_code', flat=True).first()
+    except Exception:
+        return None
+    return mapping.get(code) if code else None
+
 class ClassesPagination(PageNumberPagination):
     page_size = 500
     page_size_query_param = 'page_size'
@@ -954,10 +970,16 @@ class ClassOccurrenceViewSet(viewsets.ModelViewSet):
         upcoming_only = (params.get('upcoming_only') or '').strip().lower() == 'true'
 
         if trainer_id and trainer_id.upper() != 'ALL':
-            qs = qs.filter(
-                Q(trainer_assignments__trainer_profile_id=trainer_id) |
-                Q(trainer_assignments__trainer_profile__employee_profile__user_profile__user_id=trainer_id)
-            ).exclude(trainer_assignments__status__in=['CANCELLED', 'REPLACED'])
+            # Branch fallback trainer logins (e.g. "Trainer Goregoan") see every class of their branch,
+            # assigned or not, so the branch can always run attendance from that login.
+            fallback_branch = _fallback_branch_for_trainer(alias, trainer_id)
+            if fallback_branch:
+                qs = qs.filter(branch_id=fallback_branch)
+            else:
+                qs = qs.filter(
+                    Q(trainer_assignments__trainer_profile_id=trainer_id) |
+                    Q(trainer_assignments__trainer_profile__employee_profile__user_profile__user_id=trainer_id)
+                ).exclude(trainer_assignments__status__in=['CANCELLED', 'REPLACED'])
 
         if from_date:
             qs = qs.filter(occurrence_date__gte=from_date)

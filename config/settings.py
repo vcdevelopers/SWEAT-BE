@@ -715,6 +715,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'apps.tenant_core.tasks.expire_overdue_memberships_periodic_task',
         'schedule': float(os.getenv('CELERY_SCHEDULE_MEMBERSHIP_EXPIRY_SECONDS', '3600.0')),  # hourly
     },
+    'tenant-timewatch-sync-punches': {
+        'task': 'apps.tenant_core.tasks.timewatch_sync_punches_periodic_task',
+        'schedule': float(os.getenv('CELERY_SCHEDULE_TIMEWATCH_SYNC_SECONDS', '60.0')),  # every minute: gate check-in -> attendance
+        'options': {'expires': 55},
+    },
     'tenant-membership-expiry-reminders': {
         'task': 'apps.tenant_core.tasks.send_membership_expiry_reminders_periodic_task',
         'schedule': float(os.getenv('CELERY_SCHEDULE_MEMBERSHIP_REMINDER_SECONDS', '86400.0')),  # daily

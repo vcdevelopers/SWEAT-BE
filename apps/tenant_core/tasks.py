@@ -938,3 +938,49 @@ def send_membership_expiry_reminders_periodic_task(self, tenant_id: str = None, 
         'tenants_processed': len(tenant_ids),
         'results': total_results,
     }
+
+
+@shared_task(
+    bind=True,
+    name='apps.tenant_core.tasks.timewatch_sync_punches_periodic_task',
+    max_retries=0,
+    ignore_result=True,
+)
+def timewatch_sync_punches_periodic_task(self, tenant_slug: str = 'sweat', **kwargs) -> dict:
+    """
+    Pull turnstile (TimeWatch) gate punches every minute so gate check-ins mark class
+    attendance within ~1 minute (was a 10-minute cron). Same logic as the management command
+    `timewatch_sync_punches`; a cache lock prevents two runs from overlapping.
+    """
+    import os
+    from io import StringIO
+    from django.core.management import call_command
+
+    # Cross-process lock in Redis (Django's default cache is per-process).
+    lock_key = f'timewatch_sync_punches_lock:{tenant_slug}'
+    r = None
+    try:
+        import redis
+        r = redis.Redis(host=os.getenv('REDIS_HOST', '127.0.0.1'), port=int(os.getenv('REDIS_PORT', 6379)),
+                        db=0, socket_timeout=2.0)
+        if not r.set(lock_key, '1', nx=True, ex=240):
+            return {'status': 'SKIPPED_LOCKED'}
+    except Exception as exc:
+        logger.warning('[TIMEWATCH SYNC] Redis lock unavailable, running without it: %s', exc)
+        r = None
+    try:
+        out = StringIO()
+        call_command('timewatch_sync_punches', tenant=tenant_slug, days=1, stdout=out)
+        summary = out.getvalue().strip()
+        if 'new=0 ' not in summary:
+            logger.info('[TIMEWATCH SYNC] %s', summary)
+        return {'status': 'OK', 'summary': summary}
+    except Exception as exc:
+        logger.error('[TIMEWATCH SYNC] failed: %s', exc, exc_info=True)
+        return {'status': 'ERROR', 'error': str(exc)}
+    finally:
+        if r is not None:
+            try:
+                r.delete(lock_key)
+            except Exception:
+                pass

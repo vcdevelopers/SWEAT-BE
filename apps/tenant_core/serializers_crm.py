@@ -240,9 +240,25 @@ class LeadSerializer(serializers.ModelSerializer):
             except Exception:
                 data['converted_member'] = None
 
+            # Free trial is per program: a member can still trial programs they don't hold
+            member_can_trial, member_trial_reason = False, 'Already a member of every program that offers a trial.'
+            try:
+                from .services_bookings import member_profile_for_lead, member_program_ids, trialed_program_ids, trial_enabled_program_ids
+                _mp = member_profile_for_lead(alias, instance)
+                _open = (
+                    (trial_enabled_program_ids(alias, instance.organization_id) if instance.organization_id else set())
+                    - trialed_program_ids(alias, lead=instance, user_profile=_mp)
+                    - member_program_ids(alias, _mp)
+                )
+                if _open:
+                    member_can_trial, member_trial_reason = True, None
+            except Exception:
+                pass
+
             data['action_eligibility'] = {
                 'can_move_stage': False,
-                'can_book_trial': False,
+                'can_book_trial': member_can_trial,
+                'can_book_trial_reason': member_trial_reason,
                 'can_convert': False,
                 'can_takeover': False,
                 'can_view_lead': True,

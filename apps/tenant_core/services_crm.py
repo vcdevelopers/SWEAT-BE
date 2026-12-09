@@ -2112,9 +2112,12 @@ class CRMLeadService:
             if lead.organization_id != branch.organization_id:
                 raise ValidationError("Lead and Branch belong to different organizations.")
 
+            # Free trial is per program: an existing member (converted lead) may take one trial
+            # in each program they are not a member of (e.g. Pilates member -> Bootcamp trial).
             from .models_crm import LeadConversion
-            if lead.current_status == 'CONVERTED' or LeadConversion.objects.using(alias).filter(lead=lead).exists():
-                raise ValidationError("This lead has already been converted to a member. The CRM sales journey is terminal. Bookings must be made via the Member schedule.")
+            from .services_bookings import member_profile_for_lead, member_program_ids, trialed_program_ids
+            is_member_lead = lead.current_status == 'CONVERTED' or LeadConversion.objects.using(alias).filter(lead=lead).exists()
+            member_profile = member_profile_for_lead(alias, lead) if is_member_lead else None
 
             try:
                 occ = ClassOccurrence.objects.using(alias).select_for_update().get(id=class_occurrence_id)
@@ -2157,6 +2160,14 @@ class CRMLeadService:
             if branch_avail and branch_avail.status == 'DISABLED':
                 raise ValidationError("This class is disabled at the selected branch.")
 
+            trial_program_id = occ.class_template.program_id
+            trial_program_name = occ.class_template.program.name if occ.class_template.program else 'this program'
+            if trial_program_id:
+                if member_profile is not None and trial_program_id in member_program_ids(alias, member_profile):
+                    raise ValidationError(f"{lead.first_name or 'This member'} already has an active {trial_program_name} membership. Book this class from the Member schedule.")
+                if trial_program_id in trialed_program_ids(alias, lead=lead, user_profile=member_profile):
+                    raise ValidationError(f"{lead.first_name or 'This person'} has already used the free trial for {trial_program_name}. One free trial is allowed per program.")
+
             effective_capacity = (
                 occ.capacity
                 if occ.capacity is not None
@@ -2183,11 +2194,21 @@ class CRMLeadService:
             if not allowed:
                 raise ValidationError(reason or "Booking policy does not allow trial for this session.")
 
-            # Enforce single active trial per lead: a lead cannot have multiple active trials concurrently
-            existing_active_trial = TrialBooking.objects.using(alias).filter(
+            # One active trial per program at a time (a Pilates trial must not block a Bootcamp trial)
+            active_trials = TrialBooking.objects.using(alias).filter(
                 lead=lead,
                 status__in=['BOOKED', 'CONFIRMED', 'SCHEDULED'],
-            ).exclude(confirmation_status__in=['CANCELLED', 'DECLINED']).first()
+            ).exclude(confirmation_status__in=['CANCELLED', 'DECLINED'])
+            existing_active_trial = None
+            for _t in active_trials.select_related('class_occurrence__class_template', 'lead'):
+                _t_prog = (
+                    _t.class_occurrence.class_template.program_id
+                    if getattr(_t, 'class_occurrence', None) and _t.class_occurrence.class_template_id
+                    else getattr(_t.lead, 'interested_program_id', None)
+                )
+                if not trial_program_id or not _t_prog or _t_prog == trial_program_id:
+                    existing_active_trial = _t
+                    break
             if existing_active_trial:
                 raise ValidationError("This lead already has an active trial booked. Reschedule or cancel the existing trial before booking a new session.")
 
@@ -2258,19 +2279,21 @@ class CRMLeadService:
                 changed_by_user=actor_user,
             )
 
-            if confirm_upfront:
+            # An existing member taking a trial in another program stays CONVERTED
+            if confirm_upfront and not is_member_lead:
                 lead.current_status = 'TRIAL_CONFIRMED'
                 lead.save(using=alias, update_fields=['current_status', 'updated_at'])
 
             # Configurable stage automation for TRIAL_BOOKED / TRIAL_CONFIRMED
-            from .services_stage_automation import CRMStageAutomationService
-            CRMStageAutomationService.evaluate_and_transition(
-                lead=lead,
-                trigger_event='TRIAL_CONFIRMED' if confirm_upfront else 'TRIAL_BOOKED',
-                context={'trial': trial, 'scheduled_start': scheduled_start},
-                actor_user=actor_user,
-                db_alias=alias,
-            )
+            if not is_member_lead:
+                from .services_stage_automation import CRMStageAutomationService
+                CRMStageAutomationService.evaluate_and_transition(
+                    lead=lead,
+                    trigger_event='TRIAL_CONFIRMED' if confirm_upfront else 'TRIAL_BOOKED',
+                    context={'trial': trial, 'scheduled_start': scheduled_start},
+                    actor_user=actor_user,
+                    db_alias=alias,
+                )
 
             record_business_audit(
                 organization=lead.organization,

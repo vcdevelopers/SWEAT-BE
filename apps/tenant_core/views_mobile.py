@@ -854,7 +854,8 @@ def _process_social_login(request, email, first_name, last_name, avatar_url, pro
         from .services_bookings import trialed_program_ids, trial_enabled_program_ids
         _trialed_pids = trialed_program_ids(alias, user_profile=profile, email=email, phone=user.phone)
         _trial_programs = trial_enabled_program_ids(alias, user.organization_id)
-        can_book_any_trial = (not has_active_membership) and bool(_trial_programs - _trialed_pids)
+        from .services_bookings import member_program_ids
+        can_book_any_trial = bool(_trial_programs - _trialed_pids - member_program_ids(alias, profile))
 
         return Response({
             'access': str(tokens.access_token),
@@ -2498,6 +2499,15 @@ class MobileClaimFreeTrialView(APIView):
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        from .services_bookings import member_program_ids
+        if _prog_id and _prog_id in member_program_ids(alias, profile):
+            return Response(
+                {
+                    'detail': 'You already have a membership for this program. Please book this class from your membership.',
+                    'code': 'ALREADY_MEMBER_OF_PROGRAM',
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         # Check occurrence lifecycle and start/end time boundaries
         now = timezone.now()
@@ -2630,8 +2640,9 @@ class MobileClaimFreeTrialView(APIView):
                     db_alias=alias,
                 )
             if lead:
-                lead.current_status = 'TRIAL_BOOKED'
-                lead.save(using=alias, update_fields=['current_status'])
+                if lead.current_status != 'CONVERTED':
+                    lead.current_status = 'TRIAL_BOOKED'
+                    lead.save(using=alias, update_fields=['current_status'])
                 trial_obj, created_tb = TrialBooking.objects.using(alias).get_or_create(
                     lead=lead,
                     class_occurrence_id=occurrence.id,

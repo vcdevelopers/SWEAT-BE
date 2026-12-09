@@ -98,6 +98,32 @@ def trialed_program_ids(alias, *, user_profile=None, lead=None, email=None, phon
     return progs
 
 
+def member_program_ids(alias, user_profile) -> set:
+    """Programs the person currently holds a membership for (ACTIVE/PENDING/FROZEN, not ended).
+    A free trial is offered per program, so these programs are not trial-eligible."""
+    if user_profile is None:
+        return set()
+    from django.utils import timezone as _tz
+    from .models_memberships import Membership
+    return set(
+        pid for pid in Membership.objects.using(alias)
+        .filter(user_profile=user_profile, status__in=['ACTIVE', 'PENDING', 'FROZEN'], end_date__gte=_tz.localdate())
+        .values_list('program_id', flat=True) if pid
+    )
+
+
+def member_profile_for_lead(alias, lead):
+    """The member profile a converted lead became, if any."""
+    if lead is None:
+        return None
+    prof = getattr(lead, 'converted_user_profile', None)
+    if prof is not None:
+        return prof
+    from .models_crm import LeadConversion
+    conv = LeadConversion.objects.using(alias).filter(lead=lead, user_profile__isnull=False).select_related('user_profile').first()
+    return conv.user_profile if conv else None
+
+
 def trial_enabled_program_ids(alias, organization) -> set:
     """Program ids that currently offer trials (template default cap > 0, or an
     occurrence trial_capacity override > 0). Used so account-level 'can book a trial'

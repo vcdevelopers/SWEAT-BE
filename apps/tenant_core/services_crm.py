@@ -2200,12 +2200,13 @@ class CRMLeadService:
                 status__in=['BOOKED', 'CONFIRMED', 'SCHEDULED'],
             ).exclude(confirmation_status__in=['CANCELLED', 'DECLINED'])
             existing_active_trial = None
-            for _t in active_trials.select_related('class_occurrence__class_template', 'lead'):
-                _t_prog = (
-                    _t.class_occurrence.class_template.program_id
-                    if getattr(_t, 'class_occurrence', None) and _t.class_occurrence.class_template_id
-                    else getattr(_t.lead, 'interested_program_id', None)
-                )
+            _active = list(active_trials.select_related('lead'))
+            _occ_ids = [t.class_occurrence_id for t in _active if getattr(t, 'class_occurrence_id', None)]
+            _occ_prog = dict(
+                ClassOccurrence.objects.using(alias).filter(id__in=_occ_ids).values_list('id', 'class_template__program_id')
+            ) if _occ_ids else {}
+            for _t in _active:
+                _t_prog = _occ_prog.get(getattr(_t, 'class_occurrence_id', None)) or getattr(_t.lead, 'interested_program_id', None)
                 if not trial_program_id or not _t_prog or _t_prog == trial_program_id:
                     existing_active_trial = _t
                     break

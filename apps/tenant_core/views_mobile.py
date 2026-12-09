@@ -6649,12 +6649,15 @@ class MobileMembershipActionsView(APIView):
             'fee_per_day': react_info.get('fee_per_day'),
             'min_days': react_info.get('min_days', 1),
             'max_days': react_info.get('max_days'),
-            'default_days': react_info.get('days'),
+            'default_days': react_info.get('default_days') or react_info.get('days'),
+            'previous_end_date': react_info.get('previous_end_date'),
+            'gap_days': react_info.get('gap_days', 0),
+            'counts_from': 'PREVIOUS_END_DATE',
             'default_total_amount': react_info.get('total_amount'),
             'remaining_sessions': react_info.get('remaining_sessions'),
             'policy_note': (
                 f"Reactivate your expired package: one-time ₹{react_info.get('reactivation_fee', 0):.0f} + "
-                f"₹{react_info.get('fee_per_day', 0):.0f}/day for the days you choose (up to {react_info.get('max_days', 90)} days), inclusive of taxes."
+                f"₹{react_info.get('fee_per_day', 0):.0f}/day, counted from your previous expiry date, inclusive of taxes."
                 if react_info else ''
             ),
         }
@@ -7627,10 +7630,13 @@ class MobileMembershipReactivationView(APIView):
                 req_days = int(req_days)
             except (TypeError, ValueError):
                 return Response({'detail': 'days must be a number.'}, status=status.HTTP_400_BAD_REQUEST)
-            _pc = MembershipLifecycleService.get_policy_config(membership.organization, db_alias=alias)
-            _max = int(_pc.reactivation_period_days or 90)
-            if req_days < 1 or req_days > _max:
-                return Response({'detail': f'Please choose between 1 and {_max} days.', 'code': 'INVALID_DAYS'},
+            _probe = MembershipLifecycleService.calculate_reactivation(membership, days=None, db_alias=alias)
+            _min = int(_probe.get('min_days') or 1)
+            _max = int(_probe.get('max_total_days') or 90)
+            if req_days < _min or req_days > _max:
+                return Response({'detail': (f'Please choose between {_min} and {_max} days, counted from the '
+                                            f'previous expiry date {_probe.get("previous_end_date")}.'),
+                                 'code': 'INVALID_DAYS', 'min_days': _min, 'max_days': _max},
                                 status=status.HTTP_400_BAD_REQUEST)
         else:
             req_days = None  # legacy app build: flat fee for the fixed period

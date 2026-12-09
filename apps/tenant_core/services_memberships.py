@@ -1735,8 +1735,8 @@ class MembershipLifecycleService:
         and a quote for `days` (default 30, capped to max_days). Total = reactivation_fee + fee_per_day * days."""
         alias = db_alias or get_current_tenant_db_alias() or 'default'
         config = cls.get_policy_config(membership.organization, db_alias=alias)
-        max_days = int(config.reactivation_period_days or 90)
-        q_days = max(1, min(int(days) if days else min(30, max_days), max_days))
+        probe = cls.calculate_reactivation(membership, days=None, db_alias=alias)
+        q_days = int(days) if days else int(probe.get('default_days') or 30)
         calc = cls.calculate_reactivation(membership, days=q_days, db_alias=alias)
         rem = calc.get('remaining_sessions')
         return {
@@ -1745,9 +1745,14 @@ class MembershipLifecycleService:
             'is_expired': bool(calc.get('is_expired')),
             'reactivation_fee': float(calc.get('base_fee') or 0),
             'fee_per_day': float(calc.get('fee_per_day') or 0),
-            'min_days': 1,
-            'max_days': max_days,
-            'days': q_days,
+            'min_days': calc.get('min_days', 1),
+            'max_days': calc.get('max_total_days'),
+            'days': calc.get('days', q_days),
+            'default_days': calc.get('default_days'),
+            'previous_end_date': calc.get('previous_end_date'),
+            'gap_days': calc.get('gap_days', 0),
+            'usable_days': calc.get('usable_days'),
+            'counts_from': 'PREVIOUS_END_DATE',
             'total_amount': float(calc.get('fee') or 0),
             'tax_inclusive': bool(getattr(config, 'charges_tax_inclusive', True)),
             'new_end_date': calc.get('new_end_date'),
@@ -1780,8 +1785,15 @@ class MembershipLifecycleService:
         base_fee = Decimal(str(config.reactivation_fee or '0.00'))
         per_day = Decimal(str(getattr(config, 'extension_per_day_fee', 0) or '0.00'))
         max_days = int(config.reactivation_period_days or 90)
+        # Days are counted from the PREVIOUS END DATE (expiry), not from today. The member pays for
+        # the gap since expiry too, so the range is: (days since expiry + 1) .. (days since expiry + max_days).
+        prev_end = membership.end_date or today
+        gap_days = max(0, (today - prev_end).days)
+        min_total_days = gap_days + 1
+        max_total_days = gap_days + max_days
+        default_days = gap_days + min(30, max_days)
         if days is not None:
-            period = max(1, min(int(days), max_days))
+            period = max(min_total_days, min(int(days), max_total_days))
             fee_per_day = per_day
             fee = base_fee + (per_day * Decimal(period))
         else:
@@ -1811,6 +1823,12 @@ class MembershipLifecycleService:
             'window_days': window_days,
             'reactivation_count': reactivation_count,
             'new_end_date': None,
+            'previous_end_date': prev_end.isoformat(),
+            'gap_days': gap_days,
+            'min_days': min_total_days,
+            'max_total_days': max_total_days,
+            'default_days': default_days,
+            'counts_from': 'PREVIOUS_END_DATE' if days is not None else 'TODAY',
         }
 
         if not is_expired:
@@ -1829,8 +1847,13 @@ class MembershipLifecycleService:
                               f"(ended {window_end.isoformat() if window_end else 'n/a'}) and is permanently expired. "
                               f"Please purchase a new package.")}
 
-        new_end = today + timedelta(days=period)
-        return {**base, 'can_reactivate': True, 'new_end_date': new_end.isoformat(), 'error': None}
+        if days is not None:
+            new_end = prev_end + timedelta(days=period)
+        else:
+            new_end = today + timedelta(days=period)  # legacy flat-fee path (no days supplied)
+        usable_days = max(0, (new_end - today).days + 1)
+        return {**base, 'can_reactivate': True, 'new_end_date': new_end.isoformat(),
+                'usable_days': usable_days, 'error': None}
 
     @classmethod
     @transaction.atomic

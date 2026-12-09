@@ -17,6 +17,7 @@ import hashlib
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand, CommandError
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 
@@ -172,12 +173,20 @@ class Command(BaseCommand):
         for dev in TurnstileDevice.objects.using(alias).filter(is_active=True).exclude(device_serial=''):
             serial_map[dev.device_serial] = (dev, dev.branch_id, dev.direction)
 
-        # Preload existing dedupe keys for idempotency.
-        existing = set(
-            TimeWatchPunch.objects.using(alias)
-            .filter(punch_time__date__gte=from_date, punch_time__date__lte=to_date)
-            .values_list('dedupe_key', flat=True)
-        )
+        # Preload existing dedupe keys for idempotency -- by key, not by date: punch_time is stored
+        # in UTC, so an IST early-morning punch falls on the previous UTC date and was missed,
+        # re-inserted, and crashed the whole run on the unique constraint.
+        all_keys = [
+            _dedupe_key((p.get('DeviceID') or '').strip(), str(p.get('UserID') or '').strip(), p.get('PunchTime') or '')
+            for p in punches
+        ]
+        existing = set()
+        for i in range(0, len(all_keys), 500):
+            existing.update(
+                TimeWatchPunch.objects.using(alias)
+                .filter(dedupe_key__in=all_keys[i:i + 500])
+                .values_list('dedupe_key', flat=True)
+            )
 
         total = len(punches)
         new = matched = unmatched = dup = skipped = 0
@@ -208,26 +217,37 @@ class Command(BaseCommand):
             if dry_run:
                 continue
 
-            access_event = None
-            if member and branch_id:
-                access_event = _record_gate_event(alias, member, branch_id, direction, serial, user_id,
-                                                  ptime or timezone.now())
-
-            TimeWatchPunch.objects.using(alias).create(
-                device_serial=serial,
-                tw_user_id=user_id,
-                punch_time=ptime or timezone.now(),
-                in_out_mode=str(p.get('InOutMode') or ''),
-                verify_mode=str(p.get('VerifyMode') or ''),
-                dedupe_key=key,
-                device=dev,
-                branch_id=branch_id,
-                direction=direction if direction in ('ENTRY', 'EXIT') else 'UNKNOWN',
-                user_profile_id=getattr(member, 'id', None) if member else None,
-                access_event=access_event,
-                is_matched=bool(member),
-                raw=p,
-            )
+            # One punch per transaction: save the raw punch first (unique dedupe_key), and only then
+            # write the gate event / attendance, so a duplicate can never create a second event or
+            # abort the rest of the run.
+            try:
+                with transaction.atomic(using=alias):
+                    punch = TimeWatchPunch.objects.using(alias).create(
+                        device_serial=serial,
+                        tw_user_id=user_id,
+                        punch_time=ptime or timezone.now(),
+                        in_out_mode=str(p.get('InOutMode') or ''),
+                        verify_mode=str(p.get('VerifyMode') or ''),
+                        dedupe_key=key,
+                        device=dev,
+                        branch_id=branch_id,
+                        direction=direction if direction in ('ENTRY', 'EXIT') else 'UNKNOWN',
+                        user_profile_id=getattr(member, 'id', None) if member else None,
+                        access_event=None,
+                        is_matched=bool(member),
+                        raw=p,
+                    )
+                    if member and branch_id:
+                        punch.access_event = _record_gate_event(alias, member, branch_id, direction, serial,
+                                                                user_id, ptime or timezone.now())
+                        punch.save(using=alias, update_fields=['access_event'])
+            except IntegrityError:
+                dup += 1
+                new -= 1
+                if member:
+                    matched -= 1
+                else:
+                    unmatched -= 1
 
         self.stdout.write(self.style.SUCCESS(
             f'{"[dry-run] " if dry_run else ""}window {from_date}..{to_date} | '

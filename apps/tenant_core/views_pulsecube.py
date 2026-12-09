@@ -53,6 +53,7 @@ class PulseCubeViewSet(viewsets.ReadOnlyModelViewSet):
     permission_action_map = {
         'resolve': 'core.users.edit',
         'ignore': 'core.users.edit',
+        'mark_parq_complete': 'core.users.edit',
         'summary': 'core.users.view',
     }
 
@@ -116,3 +117,63 @@ class PulseCubeViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=['post'], url_path='ignore')
     def ignore(self, request, pk=None):
         return self._set_status(request, pk, 'IGNORED')
+
+    @action(detail=True, methods=['post'], url_path='mark-parq-complete')
+    def mark_parq_complete(self, request, pk=None):
+        """Staff unblock: mark the PAR-Q completed on the member's active package(s) so they can book.
+        No form submission is attached (parq_submission stays empty) and an audit event records who did it."""
+        from django.db import transaction
+        from django.utils import timezone
+        from .models_memberships import Membership
+        from .services_pulsecube import PulseCubeService
+        from .services_reliability import record_business_audit
+        db = _get_db(request)
+        event = PulseCubeEvent.objects.using(db).filter(id=pk).first()
+        if not event:
+            return Response({'detail': 'PulseCube event not found.'}, status=status.HTTP_404_NOT_FOUND)
+        if not event.user_profile_id:
+            return Response({'detail': 'This issue is not linked to a member.'}, status=status.HTTP_400_BAD_REQUEST)
+        today = timezone.now().date()
+        note = (request.data.get('note') or '').strip()
+        actor = request.user if getattr(request.user, 'is_authenticated', False) else None
+        actor_name = (f"{getattr(actor, 'first_name', '') or ''} {getattr(actor, 'last_name', '') or ''}".strip()
+                      or getattr(actor, 'email', None) or 'staff')
+        updated = []
+        with transaction.atomic(using=db):
+            qs = (Membership.objects.using(db).select_for_update()
+                  .filter(user_profile_id=event.user_profile_id, status__in=['ACTIVE', 'PENDING', 'FROZEN'],
+                          parq_form__isnull=False, end_date__gte=today)
+                  .exclude(parq_status='COMPLETED'))
+            for m in qs:
+                prev = m.parq_status
+                m.parq_status = 'COMPLETED'
+                m.parq_completed_at = timezone.now()
+                m.save(using=db, update_fields=['parq_status', 'parq_completed_at', 'updated_at'])
+                updated.append(m.membership_number or str(m.id))
+                try:
+                    record_business_audit(
+                        organization=m.organization, module='MEMBERS', action_code='PARQ_MARKED_COMPLETED_BY_STAFF',
+                        entity_type='Membership', entity_id=m.id, branch=m.home_branch, actor_user=actor,
+                        event_description=f"PAR-Q marked completed by {actor_name} from PulseCube (no form submitted).",
+                        metadata={'previous_parq_status': prev, 'pulsecube_event_id': str(event.id), 'note': note},
+                        db_alias=db,
+                    )
+                except Exception:
+                    pass
+            open_events = PulseCubeEvent.objects.using(db).filter(
+                user_profile_id=event.user_profile_id, reason_code__in=['PARQ_REQUIRED'], status='OPEN')
+            closed = 0
+            for ev in open_events:
+                PulseCubeService.resolve(ev, user=actor, note=note or f"PAR-Q marked completed by {actor_name}",
+                                         status='RESOLVED', db_alias=db)
+                closed += 1
+        event.refresh_from_db(using=db)
+        if not updated and event.status == 'OPEN' and event.reason_code == 'PARQ_REQUIRED':
+            PulseCubeService.resolve(event, user=actor, note='PAR-Q already completed', status='RESOLVED', db_alias=db)
+        return Response({
+            'success': True,
+            'memberships_updated': updated,
+            'events_resolved': closed,
+            'message': (f"PAR-Q marked completed for {len(updated)} package(s). The member can book now."
+                        if updated else "No active package with a pending PAR-Q - nothing to change."),
+        }, status=status.HTTP_200_OK)

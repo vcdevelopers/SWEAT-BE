@@ -55,6 +55,8 @@ TIMEWATCH_USER_ID_BASE = int(os.getenv('TIMEWATCH_USER_ID_BASE', '100001'))
 # When OFF, membership activation blocks until the order is fully paid (legacy policy behaviour).
 PARTIAL_PAYMENT_ACCESS_ENABLED = os.getenv('PARTIAL_PAYMENT_ACCESS_ENABLED', 'true').lower() in ('true', '1', 't', 'yes')
 PARTIAL_PAYMENT_ENTITLEMENT_CAP = int(os.getenv('PARTIAL_PAYMENT_ENTITLEMENT_CAP', '12'))
+# Credit-based packages (CREDIT_WALLET) use several credits per class: separate cap in credits.
+PARTIAL_PAYMENT_CREDIT_CAP = int(os.getenv('PARTIAL_PAYMENT_CREDIT_CAP', '26'))
 
 if not DEBUG:
     # Production security defaults (enforced when DEBUG is False)

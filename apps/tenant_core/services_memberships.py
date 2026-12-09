@@ -303,7 +303,7 @@ class MembershipLifecycleService:
             return membership
 
     @classmethod
-    def partial_payment_cap(cls, membership: Membership, alias: str) -> Optional[Decimal]:
+    def partial_payment_cap(cls, membership: Membership, alias: str, entitlement_type: Optional[str] = None) -> Optional[Decimal]:
         """Flat per-entitlement booking cap that applies while the membership's source order
         is only partially paid, or None when no cap applies (order fully paid / feature off /
         no source order). The member still SEES the full package allocation; this only limits
@@ -323,6 +323,9 @@ class MembershipLifecycleService:
         )
         if status != 'PARTIALLY_PAID':
             return None
+        # Credit-based packages spend several credits per class, so they get a separate (higher) cap.
+        if entitlement_type == 'CREDIT_WALLET':
+            return Decimal(str(getattr(_s, 'PARTIAL_PAYMENT_CREDIT_CAP', 26)))
         return Decimal(str(getattr(_s, 'PARTIAL_PAYMENT_ENTITLEMENT_CAP', 12)))
 
     @classmethod
@@ -461,7 +464,7 @@ class MembershipLifecycleService:
             # the source order is only partially paid they may consume at most
             # PARTIAL_PAYMENT_ENTITLEMENT_CAP units from this pool. The cap lifts automatically once
             # the order status becomes PAID (no uncap step needed — allocation was never reduced).
-            _pp_cap = cls.partial_payment_cap(membership, alias)
+            _pp_cap = cls.partial_payment_cap(membership, alias, entitlement_type=entitlement_type)
             if _pp_cap is not None and (ent.consumed_units + units) > _pp_cap:
                 raise ValidationError(
                     f"Partial payment pending: you can use up to {int(_pp_cap)} from this package until the balance is paid. Please pay the remaining amount to unlock the rest.",

@@ -56,6 +56,70 @@ def _resolve_member(alias, tw_user_id):
     return reg.user_profile if reg else None
 
 
+def _find_class_booking(alias, member, branch_id, ptime):
+    """The member's class booking at this branch that the punch belongs to: a live booking whose
+    class runs from 60 min before start to its end (+15 min). Nearest start wins."""
+    from apps.tenant_core.models_bookings import Booking
+    if not member or not branch_id or not ptime:
+        return None
+    cands = (Booking.objects.using(alias)
+             .filter(user_profile=member, branch_id=branch_id,
+                     status__in=['CONFIRMED', 'RESERVED', 'COMPLETED'],
+                     occurrence__start_at__gte=ptime - timedelta(hours=3),
+                     occurrence__start_at__lte=ptime + timedelta(minutes=60))
+             .select_related('occurrence__class_template', 'occurrence__branch__organization', 'branch__organization'))
+    best, best_gap = None, None
+    for b in cands:
+        occ = b.occurrence
+        start = occ.start_at
+        end = occ.end_at or (start + timedelta(minutes=60))
+        if not (start - timedelta(minutes=60) <= ptime <= end + timedelta(minutes=15)):
+            continue
+        gap = abs((start - ptime).total_seconds())
+        if best is None or gap < best_gap:
+            best, best_gap = b, gap
+    return best
+
+
+def _record_gate_event(alias, member, branch_id, direction, serial, user_id, ptime):
+    """Write the gate ENTRY/EXIT. When it belongs to a class booking, go through the shared
+    access-event service so attendance is auto-marked on ENTRY (PRESENT/LATE by grace period)
+    and checked out on EXIT -- same as the front-desk scan. Returns the AccessEvent."""
+    from apps.tenant_core.models_attendance import AccessEvent, AttendanceRecord
+    from apps.tenant_core.models_org import Branch
+    from apps.tenant_core.services_bookings import BookingWaitlistAttendanceService
+    direction = direction if direction in ('ENTRY', 'EXIT') else 'ENTRY'
+    booking = _find_class_booking(alias, member, branch_id, ptime)
+    if booking is not None:
+        try:
+            ev = BookingWaitlistAttendanceService.log_access_event(
+                user_profile=member, branch=Branch.objects.using(alias).get(id=branch_id),
+                event_type=direction, direction=direction, booking=booking,
+                device_reference=serial, provider_reference='TIMEWATCH_TURNSTILE',
+                scanned_at=ptime, db_alias=alias,
+            )
+            if ev.raw_reference != user_id:
+                AccessEvent.objects.using(alias).filter(id=ev.id).update(raw_reference=user_id)
+            if direction == 'ENTRY' and ev.event_type == 'ENTRY':
+                # record_attendance stamps "now"; use the real gate time (sync runs every 10 min).
+                AttendanceRecord.objects.using(alias).filter(booking=booking).update(check_in_at=ptime)
+            return ev
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning('TimeWatch auto-attendance failed for booking %s: %s', booking.id, exc)
+    return AccessEvent.objects.using(alias).create(
+        user_profile_id=getattr(member, 'id', None),
+        branch_id=branch_id,
+        booking=booking,
+        event_type=direction,
+        direction=direction,
+        device_reference=serial,
+        provider_reference='TIMEWATCH_TURNSTILE',
+        raw_reference=user_id,
+        event_at=ptime or timezone.now(),
+    )
+
+
 class Command(BaseCommand):
     help = 'Sync TimeWatch turnstile punches into TimeWatchPunch (+ AccessEvent when matched).'
 
@@ -63,6 +127,9 @@ class Command(BaseCommand):
         parser.add_argument('--tenant', default='sweat', help='Tenant slug (default: sweat).')
         parser.add_argument('--days', type=int, default=1, help='Days back to sync, inclusive of today (default 1).')
         parser.add_argument('--dry-run', action='store_true', help='Fetch + map but write nothing.')
+        parser.add_argument('--relink-days', type=int, default=0,
+                            help='Instead of fetching: link already-synced gate punches of the last N days '
+                                 'to class bookings and mark attendance (with --dry-run: report only).')
 
     def handle(self, *args, **options):
         tenant_slug = options['tenant']
@@ -77,6 +144,11 @@ class Command(BaseCommand):
         tenant = Tenant.objects.using('default').filter(slug=tenant_slug).first()
         if not tenant:
             raise CommandError(f"No tenant with slug '{tenant_slug}'.")
+
+        if options.get('relink_days'):
+            with tenant_database_context(tenant.id):
+                self._relink(get_tenant_db_alias(), options['relink_days'], dry_run)
+            return
 
         today_ist = timezone.now().astimezone(IST).date()
         from_date = (today_ist - timedelta(days=days - 1)).strftime('%Y-%m-%d')
@@ -138,16 +210,8 @@ class Command(BaseCommand):
 
             access_event = None
             if member and branch_id:
-                access_event = AccessEvent.objects.using(alias).create(
-                    user_profile_id=getattr(member, 'id', None),
-                    branch_id=branch_id,
-                    event_type=direction if direction in ('ENTRY', 'EXIT') else 'ENTRY',
-                    direction=direction if direction in ('ENTRY', 'EXIT') else 'ENTRY',
-                    device_reference=serial,
-                    provider_reference='TIMEWATCH_TURNSTILE',
-                    raw_reference=user_id,
-                    event_at=ptime or timezone.now(),
-                )
+                access_event = _record_gate_event(alias, member, branch_id, direction, serial, user_id,
+                                                  ptime or timezone.now())
 
             TimeWatchPunch.objects.using(alias).create(
                 device_serial=serial,
@@ -169,3 +233,34 @@ class Command(BaseCommand):
             f'{"[dry-run] " if dry_run else ""}window {from_date}..{to_date} | '
             f'fetched={total} new={new} (matched={matched}, unmatched={unmatched}) '
             f'dup={dup} skipped={skipped} | devices_mapped={len(serial_map)}'))
+
+    def _relink(self, alias, days, dry_run):
+        """Backfill: gate events synced before auto-attendance existed have no booking."""
+        from apps.tenant_core.models_attendance import AccessEvent, AttendanceRecord
+        from apps.tenant_core.models_devices import TimeWatchPunch
+        since = timezone.now() - timedelta(days=days)
+        evs = (AccessEvent.objects.using(alias)
+               .filter(provider_reference='TIMEWATCH_TURNSTILE', booking__isnull=True,
+                       user_profile__isnull=False, event_at__gte=since)
+               .order_by('event_at'))
+        linked = marked = 0
+        for ev in evs:
+            b = _find_class_booking(alias, ev.user_profile, ev.branch_id, ev.event_at)
+            if not b:
+                continue
+            linked += 1
+            already = AttendanceRecord.objects.using(alias).filter(
+                booking=b, status__in=['PRESENT', 'LATE', 'LATE_SHOW', 'ATTENDED']).exists()
+            will_mark = ev.direction == 'ENTRY' and not already
+            marked += int(will_mark)
+            self.stdout.write(f"{'[dry-run] ' if dry_run else ''}{ev.event_at:%Y-%m-%d %H:%M} {ev.direction} "
+                              f"{b.booking_number} {b.status}{' -> mark attendance' if will_mark else ''}")
+            if dry_run:
+                continue
+            new_ev = _record_gate_event(alias, ev.user_profile, ev.branch_id, ev.direction,
+                                        ev.device_reference, ev.raw_reference, ev.event_at)
+            TimeWatchPunch.objects.using(alias).filter(access_event=ev).update(access_event=new_ev)
+            ev.delete(using=alias)
+        self.stdout.write(self.style.SUCCESS(
+            f"{'[dry-run] ' if dry_run else ''}relink last {days}d: events={evs.count() if dry_run else '-'} "
+            f"linked={linked} attendance_marked={marked}"))

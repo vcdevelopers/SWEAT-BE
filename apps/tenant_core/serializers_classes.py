@@ -137,7 +137,9 @@ class ClassTemplateSerializer(serializers.ModelSerializer):
         validators = []
 
     def validate(self, attrs):
-        if not attrs.get('name'):
+        # Default the name only on create (or an explicitly blank name) - a partial edit that
+        # doesn't send the name must keep the current one, not rename it to the category.
+        if not attrs.get('name') and (self.instance is None or 'name' in attrs):
             category = attrs.get('category')
             if category:
                 attrs['name'] = category.name
@@ -147,6 +149,24 @@ class ClassTemplateSerializer(serializers.ModelSerializer):
                 attrs['name'] = self.instance.name
             else:
                 raise serializers.ValidationError({'category': 'Please select a Class Name.'})
+        # Block duplicates: an ACTIVE class with the same name in the same category.
+        inst = self.instance
+        new_status = attrs.get('status', getattr(inst, 'status', 'ACTIVE') if inst else 'ACTIVE')
+        name_changed = inst is None or ('name' in attrs and attrs['name'] != inst.name) or \
+            ('category' in attrs and attrs.get('category') != getattr(inst, 'category', None))
+        reactivating = inst is not None and inst.status != 'ACTIVE' and new_status == 'ACTIVE'
+        if new_status == 'ACTIVE' and (name_changed or reactivating):
+            from .services_classes import find_duplicate_class_template
+            from .context import get_tenant_db_alias
+            req = self.context.get('request')
+            alias = (get_tenant_db_alias() or getattr(getattr(req, 'user', None), '_db_alias', None)
+                     or getattr(req, '_tenant_db_alias', None) or self.context.get('db_alias') or 'default')
+            cat = attrs.get('category', getattr(inst, 'category', None) if inst else None)
+            dup = find_duplicate_class_template(alias, attrs.get('name') or getattr(inst, 'name', ''),
+                                                getattr(cat, 'id', None), exclude_id=getattr(inst, 'id', None))
+            if dup is not None:
+                raise serializers.ValidationError({'name': f'A class named "{dup.name}" already exists '
+                                                           f'(code {dup.code}). Use or edit that one instead.'})
         return attrs
 
     def _save_branch_capacities(self, instance):

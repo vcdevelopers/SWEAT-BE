@@ -41,6 +41,32 @@ from .services_schedule import BranchScheduleService
 from .services_reliability import record_business_audit, enqueue_outbox_event
 
 
+
+def normalize_class_name(name):
+    return ' '.join((name or '').split()).lower()
+
+
+def find_duplicate_class_template(db_alias, name, category_id=None, exclude_id=None):
+    """An ACTIVE class template with the same name (case/space-insensitive) and, when known,
+    the same category. Returns the most-scheduled match, or None. Used to stop duplicates."""
+    key = normalize_class_name(name)
+    if not key:
+        return None
+    qs = ClassTemplate.objects.using(db_alias).filter(status='ACTIVE')
+    if exclude_id:
+        qs = qs.exclude(id=exclude_id)
+    cands = [t for t in qs if normalize_class_name(t.name) == key]
+    if category_id:
+        same_cat = [t for t in cands if t.category_id is None or str(t.category_id) == str(category_id)]
+        cands = same_cat
+    if not cands:
+        return None
+    from django.db.models import Count
+    usage = dict(ClassOccurrence.objects.using(db_alias).filter(class_template__in=cands)
+                 .values_list('class_template_id').annotate(n=Count('id')))
+    return sorted(cands, key=lambda t: -usage.get(t.id, 0))[0]
+
+
 class ClassSchedulingService:
     """
     Service managing Class Templates, Schedule Rules, Occurrence Generation,
@@ -70,6 +96,10 @@ class ClassSchedulingService:
         db_alias: Optional[str] = None,
     ) -> ClassTemplate:
         alias = db_alias or 'default'
+        if status == 'ACTIVE':
+            dup = find_duplicate_class_template(alias, name, getattr(category, 'id', None))
+            if dup is not None:
+                raise ValidationError(f'A class named "{dup.name}" already exists (code {dup.code}). Use or edit that one instead.')
         tpl = ClassTemplate(
             organization=organization,
             category=category,

@@ -723,6 +723,7 @@ def sync_live_legacy_member_to_tenant(primary_uid: int, tenant_alias: str, org_i
                 )
 
         # 5. Synchronize All Class Bookings & Attendance
+        _tpl_cache = {}  # class name -> ClassTemplate (one lookup per name per run)
         for b in bookings:
             b_uid = b[0]
             b_book_id = str(b[1] or '').strip()
@@ -743,16 +744,20 @@ def sync_live_legacy_member_to_tenant(primary_uid: int, tenant_alias: str, org_i
             tpl_uuid = uuid.UUID(gen_uuid('classtpl', tpl_code))
 
             org_uuid = uuid.UUID(org_id) if org_id else uuid.UUID('299b7ef9-00c1-4d62-937f-4554b3ba0810')
-            ct, _ = ClassTemplate.objects.using(tenant_alias).update_or_create(
-                id=tpl_uuid,
-                defaults={
-                    'organization_id': org_uuid,
-                    'code': tpl_code,
-                    'name': class_name,
-                    'default_duration_minutes': 50,
-                    'status': 'ACTIVE',
-                }
-            )
+            # Reuse the existing active class of this name (never create a look-alike copy, and
+            # never flip a deactivated duplicate back to ACTIVE).
+            from .services_classes import find_duplicate_class_template
+            _ck = class_name.lower()
+            ct = _tpl_cache.get(_ck)
+            if ct is None:
+                ct = find_duplicate_class_template(tenant_alias, class_name)
+            if ct is None:
+                ct = ClassTemplate.objects.using(tenant_alias).filter(id=tpl_uuid).first()
+            if ct is None:
+                ct = ClassTemplate.objects.using(tenant_alias).create(
+                    id=tpl_uuid, organization_id=org_uuid, code=tpl_code, name=class_name,
+                    default_duration_minutes=50, status='ACTIVE')
+            _tpl_cache[_ck] = ct
 
             # ClassOccurrence
             occ_uuid = uuid.UUID(gen_uuid('occurrence', slot_id)) if slot_id else uuid.UUID(gen_uuid('occurrence_bkg', b_uid))

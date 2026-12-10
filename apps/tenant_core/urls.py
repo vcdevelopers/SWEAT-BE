@@ -125,6 +125,7 @@ from .views_classes import (
     ClassDemandPlanningRunViewSet,
     ClassScheduleRecommendationViewSet,
     ClassScheduleBulkImportViewSet,
+    ClassVideoBulkImportViewSet,
 )
 from .views_appointments import (
     AppointmentTypeViewSet,
@@ -268,6 +269,7 @@ router.register(r'class-demand-events', ClassDemandEventViewSet, basename='class
 router.register(r'class-demand-planning-runs', ClassDemandPlanningRunViewSet, basename='class-demand-planning-run')
 router.register(r'class-schedule-recommendations', ClassScheduleRecommendationViewSet, basename='class-schedule-recommendation')
 router.register(r'class-schedule-bulk-import', ClassScheduleBulkImportViewSet, basename='class-schedule-bulk-import')
+router.register(r'class-video-bulk-import', ClassVideoBulkImportViewSet, basename='class-video-bulk-import')
 
 router.register(r'terms-documents', TermsDocumentViewSet, basename='terms-document')
 router.register(r'terms-document-versions', TermsDocumentVersionViewSet, basename='terms-document-version')

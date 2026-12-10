@@ -2502,7 +2502,16 @@ class ClassScheduleBulkImportViewSet(viewsets.ViewSet):
     required_module = 'ops'
     required_submodule = 'classes'
     required_permission = 'ops.classes.edit'
-    permission_action_map = {'preview': 'ops.classes.view', 'commit': 'ops.classes.create'}
+    permission_action_map = {'preview': 'ops.classes.view', 'commit': 'ops.classes.create', 'sample': 'ops.classes.view'}
+
+    @action(detail=False, methods=['get'], url_path='sample')
+    def sample(self, request):
+        from django.http import HttpResponse
+        from .services_class_bulk_import import ClassScheduleBulkImportService as S
+        data = S.build_sample(_get_db(request))
+        resp = HttpResponse(data, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        resp['Content-Disposition'] = 'attachment; filename="class_schedule_upload_sample.xlsx"'
+        return resp
 
     def _rows(self, request, alias):
         f = request.FILES.get('file') or request.FILES.get('excel_file')
@@ -2526,10 +2535,14 @@ class ClassScheduleBulkImportViewSet(viewsets.ViewSet):
             'date': r['date_disp'], 'branch': r['branch_name'], 'class': r['class_name'],
             'trainer': r['trainer_name'], 'trainer_unresolved': r['trainer_unresolved'],
             'start': r['start_disp'], 'end': r['end_disp'], 'capacity': r['capacity'],
+            'action': r.get('action'), 'existing_class': r.get('existing_class', ''),
         } for r in resolved]
         summary = {
             'total': len(resolved),
-            'ready': sum(1 for r in resolved if r['ok']),
+            'ready': sum(1 for r in resolved if r['ok'] and r.get('action') != 'unchanged'),
+            'to_create': sum(1 for r in resolved if r['ok'] and r.get('action') == 'create'),
+            'to_update': sum(1 for r in resolved if r['ok'] and r.get('action') == 'update'),
+            'unchanged': sum(1 for r in resolved if r['ok'] and r.get('action') == 'unchanged'),
             'errors': sum(1 for r in resolved if not r['ok']),
             'with_trainer': sum(1 for r in resolved if r['ok'] and r['trainer']),
             'trainer_unresolved': sum(1 for r in resolved if r['trainer_unresolved']),
@@ -2544,4 +2557,76 @@ class ClassScheduleBulkImportViewSet(viewsets.ViewSet):
             return err
         from .services_class_bulk_import import ClassScheduleBulkImportService as S
         result = S.commit(resolved, alias, actor=getattr(request, 'user', None))
+        return Response({'status': 'DONE', 'result': result}, status=status.HTTP_200_OK)
+
+
+class ClassVideoBulkImportViewSet(viewsets.ViewSet):
+    """
+    Day-wise class video links from Excel (upsert by Date + Program + Class Type).
+      GET  .../class-video-bulk-import/sample/    -> sample .xlsx
+      POST .../class-video-bulk-import/preview/   (multipart 'file') -> validated rows, no writes
+      POST .../class-video-bulk-import/commit/    (multipart 'file') -> creates/updates videos + classes
+    """
+    parser_classes = [MultiPartParser, FormParser]
+    permission_classes = [RequireActiveTenantAndOrg, TenantRBACPermission]
+    required_module = 'ops'
+    required_submodule = 'classes'
+    required_permission = 'ops.classes.edit'
+    permission_action_map = {'preview': 'ops.classes.view', 'commit': 'ops.classes.edit', 'sample': 'ops.classes.view'}
+
+    @action(detail=False, methods=['get'], url_path='sample')
+    def sample(self, request):
+        from django.http import HttpResponse
+        from .services_class_video_bulk_import import ClassVideoBulkImportService as S
+        data = S.build_sample(_get_db(request))
+        resp = HttpResponse(data, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        resp['Content-Disposition'] = 'attachment; filename="class_video_upload_sample.xlsx"'
+        return resp
+
+    def _rows(self, request, alias):
+        f = request.FILES.get('file') or request.FILES.get('excel_file')
+        if not f:
+            return None, Response({'error': 'No file uploaded.'}, status=status.HTTP_400_BAD_REQUEST)
+        from .services_class_video_bulk_import import ClassVideoBulkImportService as S
+        try:
+            raw = S.read_rows(f.read())
+        except Exception as exc:
+            return None, Response({'error': f'Could not read the sheet: {exc}'}, status=status.HTTP_400_BAD_REQUEST)
+        return S.resolve_and_validate(raw, alias), None
+
+    @action(detail=False, methods=['post'], url_path='preview')
+    def preview(self, request):
+        alias = _get_db(request)
+        resolved, err = self._rows(request, alias)
+        if err:
+            return err
+        rows = [{
+            'row': r['row'], 'ok': r['ok'], 'errors': r['errors'],
+            'date': r['date_disp'], 'program': r['program_disp'], 'class_type': r['type_disp'],
+            'url': r['url'], 'old_url': r['old_url'], 'action': r['action'],
+            'classes': len(r['classes']), 'classes_to_change': r['classes_to_change'],
+        } for r in resolved]
+        summary = {
+            'total': len(resolved),
+            'ready': sum(1 for r in resolved if r['ok']),
+            'errors': sum(1 for r in resolved if not r['ok']),
+            'to_create': sum(1 for r in resolved if r['ok'] and r['action'] == 'create'),
+            'to_update': sum(1 for r in resolved if r['ok'] and r['action'] == 'update'),
+            'unchanged': sum(1 for r in resolved if r['ok'] and r['action'] == 'unchanged'),
+            'classes_to_change': sum(r['classes_to_change'] for r in resolved if r['ok']),
+        }
+        return Response({'summary': summary, 'rows': rows}, status=status.HTTP_200_OK)
+
+    @action(detail=False, methods=['post'], url_path='commit')
+    def commit(self, request):
+        alias = _get_db(request)
+        resolved, err = self._rows(request, alias)
+        if err:
+            return err
+        org = _get_org(request)
+        if org is None:
+            from .models_org import Organization
+            org = Organization.objects.using(alias).first()
+        from .services_class_video_bulk_import import ClassVideoBulkImportService as S
+        result = S.commit(resolved, alias, org)
         return Response({'status': 'DONE', 'result': result}, status=status.HTTP_200_OK)

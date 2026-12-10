@@ -12,6 +12,9 @@ Template columns (header row, any order, case-insensitive):
 - Class ID   = ClassTemplate UUID
 - Trainer ID = TrainerProfile trainer_code (e.g. TR-0064) or TrainerProfile UUID
 - Times in IST, 24h (06:30) or 12h with AM/PM; Date as DD-MM-YYYY / YYYY-MM-DD / Excel date.
+
+Upsert: if a class already exists at the same branch + start time for the same program,
+that class is UPDATED (class, end time, capacity, trainer) instead of adding a new one.
 """
 
 import io
@@ -39,8 +42,8 @@ _HEADER_ORDER = [
     ('trainer', 'trainer_name'), ('coach', 'trainer_name'),
     ('date', 'date'),
     ('start', 'start'), ('end', 'end'),
-    ('capacity', 'capacity'), ('cap', 'capacity'),
     ('trial capacity', 'trial_capacity'), ('trial cap', 'trial_capacity'), ('trials', 'trial_capacity'),
+    ('capacity', 'capacity'), ('cap', 'capacity'),
 ]
 
 _TIME_RE = re.compile(r'^\s*(\d{1,2})[:.\-](\d{2})\s*(am|pm)?\s*$', re.IGNORECASE)
@@ -130,7 +133,8 @@ class ClassScheduleBulkImportService:
         rows = []
         for r in range(header_row + 1, max_r + 1):
             row = {f: g(r, f) for f in ['date', 'branch_name', 'branch_id', 'class_name',
-                                        'class_id', 'trainer_name', 'trainer_id', 'start', 'end', 'capacity']}
+                                        'class_id', 'trainer_name', 'trainer_id', 'start', 'end', 'capacity',
+                                        'trial_capacity']}
             if not any(str(v).strip() for v in row.values()):
                 continue  # blank line
             row['_row'] = r
@@ -141,11 +145,14 @@ class ClassScheduleBulkImportService:
     def resolve_and_validate(cls, rows, db_alias):
         branches = {str(b.id): b for b in Branch.objects.using(db_alias).all()}
         branch_by_name = {}
-        for b in branches.values():
+        # duplicate names exist (old INACTIVE copies): an ACTIVE branch wins the name
+        for b in sorted(branches.values(), key=lambda x: 0 if (getattr(x, 'status', 'ACTIVE') or 'ACTIVE') == 'ACTIVE' else 1):
             branch_by_name.setdefault((b.name or '').strip().lower(), b)
         templates = {str(t.id): t for t in ClassTemplate.objects.using(db_alias).filter(status='ACTIVE')}
         tmpl_by_name = {}
-        for t in templates.values():
+        # several templates share a name (e.g. "Sweat Stretch"): the most-scheduled one wins
+        usage = _template_usage(db_alias)
+        for t in sorted(templates.values(), key=lambda x: -usage.get(x.id, 0)):
             tmpl_by_name.setdefault((t.name or '').strip().lower(), t)
         tr_by_id, tr_by_code, tr_by_name = {}, {}, {}
         for tp in TrainerProfile.objects.using(db_alias).filter(trainer_status='ACTIVE'):
@@ -208,8 +215,32 @@ class ClassScheduleBulkImportService:
             if dt and st is not None and et is not None:
                 start_utc = datetime.datetime(dt.year, dt.month, dt.day, st // 60, st % 60, tzinfo=UTC) - IST_OFFSET
                 end_utc = datetime.datetime(dt.year, dt.month, dt.day, et // 60, et % 60, tzinfo=UTC) - IST_OFFSET
+            cap_given = bool(str(r.get('capacity') or '').strip())
+            tcap_given = bool(str(r.get('trial_capacity') or '').strip())
+            action, existing = None, None
+            if not errs:
+                existing, match_err = _find_existing(db_alias, br, tmpl, start_utc)
+                if match_err:
+                    errs.append(match_err)
+                elif existing is None:
+                    action = 'create'
+                else:
+                    booked = _active_bookings(db_alias, existing)
+                    new_cap = cap if cap_given else existing.capacity
+                    if new_cap is not None and booked > int(new_cap):
+                        errs.append(f'capacity {new_cap} is below {booked} booked')
+                    else:
+                        cur_tr = _lead_trainer_id(db_alias, existing)
+                        same = (existing.class_template_id == tmpl.id and existing.end_at == end_utc
+                                and (not cap_given or existing.capacity == cap)
+                                and (not tcap_given or existing.trial_capacity == tcap)
+                                and (tp is None or cur_tr == tp.id))
+                        action = 'unchanged' if same else 'update'
             out.append({
                 'row': r.get('_row'),
+                'action': action, 'existing': existing,
+                'existing_class': (existing.class_template.name if existing and existing.class_template else ''),
+                'cap_given': cap_given, 'tcap_given': tcap_given,
                 'ok': not errs,
                 'errors': errs,
                 'branch': br, 'template': tmpl, 'trainer': tp,
@@ -228,15 +259,42 @@ class ClassScheduleBulkImportService:
 
     @classmethod
     def commit(cls, resolved, db_alias, actor=None):
-        res = {'created': 0, 'duplicates': 0, 'errors': 0,
+        res = {'created': 0, 'updated': 0, 'unchanged': 0, 'duplicates': 0, 'errors': 0,
                'trainer_assigned': 0, 'trainer_conflict': 0, 'trainer_unresolved': 0}
         for r in resolved:
             if not r['ok']:
                 res['errors'] += 1
                 continue
-            if ClassOccurrence.objects.using(db_alias).filter(
-                    branch=r['branch'], class_template=r['template'], start_at=r['start_utc']).exists():
-                res['duplicates'] += 1
+            if r.get('action') == 'unchanged':
+                res['unchanged'] += 1
+                continue
+            if r.get('action') == 'update' and r.get('existing') is not None:
+                occ = r['existing']
+                template_changed = occ.class_template_id != r['template'].id
+                occ.class_template = r['template']
+                occ.end_at = r['end_utc']
+                fields = ['class_template', 'end_at', 'updated_at']
+                if r.get('cap_given') and r['capacity']:
+                    occ.capacity = int(r['capacity'])
+                    fields.append('capacity')
+                if r.get('tcap_given') and r.get('trial_capacity') is not None:
+                    occ.trial_capacity = r['trial_capacity']
+                    fields.append('trial_capacity')
+                occ.save(using=db_alias, update_fields=fields)
+                if template_changed:
+                    try:
+                        from .services_class_video_bulk_import import restamp_for_template_change
+                        restamp_for_template_change(occ, db_alias)
+                    except Exception:
+                        pass
+                res['updated'] += 1
+                if r['trainer']:
+                    if _set_lead_trainer(db_alias, occ, r['trainer']):
+                        res['trainer_assigned'] += 1
+                    else:
+                        res['trainer_conflict'] += 1
+                elif r['trainer_unresolved']:
+                    res['trainer_unresolved'] += 1
                 continue
             occ = ClassOccurrence.objects.using(db_alias).create(
                 class_template=r['template'], branch=r['branch'], schedule_rule=None,
@@ -257,3 +315,159 @@ class ClassScheduleBulkImportService:
             elif r['trainer_unresolved']:
                 res['trainer_unresolved'] += 1
         return res
+
+    @classmethod
+    def build_sample(cls, db_alias):
+        """Sample workbook: the upload sheet with example rows + reference lists of real
+        branches, classes and trainers (IDs to copy)."""
+        from openpyxl.styles import Font, PatternFill
+        usage = _template_usage(db_alias)
+        b_usage = _branch_usage(db_alias)
+        branches = sorted(Branch.objects.using(db_alias).filter(status='ACTIVE'),
+                          key=lambda b: -b_usage.get(b.id, 0))
+        branches = [b for b in branches if b_usage.get(b.id, 0)] or branches
+        all_templates = list(ClassTemplate.objects.using(db_alias).filter(status='ACTIVE')
+                             .select_related('program', 'category'))
+        templates = sorted(all_templates, key=lambda t: -usage.get(t.id, 0))
+        tr_usage = _trainer_usage(db_alias)
+        trainers = sorted(TrainerProfile.objects.using(db_alias).filter(trainer_status='ACTIVE'),
+                          key=lambda tp: -tr_usage.get(tp.id, 0))
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = 'Classes'
+        ws.append(['Date', 'Branch Name', 'Branch ID', 'Class Name', 'Class ID', 'Trainer Name',
+                   'Trainer ID', 'Start Time', 'End Time', 'Capacity', 'Trial Capacity'])
+        day = (datetime.date.today() + timedelta(days=1)).strftime('%d-%m-%Y')
+        b0 = branches[0] if branches else None
+        for i, (st, en) in enumerate([('07:00', '08:00'), ('20:00', '21:00')]):
+            t = templates[i] if len(templates) > i else None
+            tr = trainers[i] if len(trainers) > i else None
+            ws.append([day, b0.name if b0 else 'Andheri West', str(b0.id) if b0 else '',
+                       t.name if t else 'Sweat Total', str(t.id) if t else '',
+                       _trainer_name(tr) if tr else '', (getattr(tr, 'trainer_code', '') or '') if tr else '',
+                       st, en, (t.default_capacity if t else 10) or 10, (t.default_trial_capacity if t else 2) or 0])
+        _style(ws, [12, 18, 38, 24, 38, 20, 12, 11, 11, 10, 13])
+
+        rb = wb.create_sheet('Branches')
+        rb.append(['Branch Name', 'Branch ID'])
+        for b in sorted(branches, key=lambda b: b.name or ''):
+            rb.append([b.name, str(b.id)])
+        _style(rb, [28, 38])
+        rc = wb.create_sheet('Classes List')
+        rc.append(['Class Name', 'Class ID', 'Program', 'Category', 'Default Capacity', 'Classes scheduled (last 30 days on)'])
+        for t in sorted(all_templates, key=lambda t: ((t.name or '').lower(), -usage.get(t.id, 0))):
+            rc.append([t.name, str(t.id), t.program.name if t.program else '',
+                       t.category.name if t.category else '', t.default_capacity, usage.get(t.id, 0)])
+        _style(rc, [30, 38, 22, 18, 16, 20])
+        rt = wb.create_sheet('Trainers')
+        rt.append(['Trainer Name', 'Trainer ID'])
+        for tp in sorted([t for t in trainers if tr_usage.get(t.id, 0)] or trainers, key=lambda x: _trainer_name(x).lower()):
+            rt.append([_trainer_name(tp), getattr(tp, 'trainer_code', '') or str(tp.id)])
+        _style(rt, [28, 16])
+        rn = wb.create_sheet('Notes')
+        for line in [
+            'One row per class session. Times are IST (24h like 20:00, or 8:00 PM).',
+            'Branch, Class and Trainer: the ID is used first, the name if the ID is blank.',
+            'If a class already exists at the same branch, date and start time for the same program, '
+            'it is updated (class, end time, capacity, trainer) - not added again.',
+            'Leave Capacity / Trial Capacity blank to keep the current value (or the class default for new ones).',
+        ]:
+            rn.append([line])
+        rn.column_dimensions['A'].width = 120
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+
+
+INACTIVE_OCC_STATUSES = ['CANCELLED', 'DEACTIVATED']
+
+
+def _recent_occ(db_alias):
+    since = datetime.date.today() - timedelta(days=30)
+    return ClassOccurrence.objects.using(db_alias).filter(occurrence_date__gte=since)
+
+
+def _template_usage(db_alias):
+    from django.db.models import Count
+    return dict(_recent_occ(db_alias).values_list('class_template_id').annotate(n=Count('id')))
+
+
+def _branch_usage(db_alias):
+    from django.db.models import Count
+    return dict(_recent_occ(db_alias).values_list('branch_id').annotate(n=Count('id')))
+
+
+def _trainer_usage(db_alias):
+    from django.db.models import Count
+    since = datetime.date.today() - timedelta(days=30)
+    return dict(ClassOccurrenceTrainer.objects.using(db_alias)
+                .filter(occurrence__occurrence_date__gte=since)
+                .values_list('trainer_profile_id').annotate(n=Count('id')))
+
+
+def _program_key(tmpl):
+    if tmpl is None:
+        return None
+    if getattr(tmpl, 'program_id', None):
+        return ('program', tmpl.program_id)
+    if getattr(tmpl, 'category_id', None):
+        return ('category', tmpl.category_id)
+    return ('template', tmpl.id)
+
+
+def _find_existing(db_alias, branch, tmpl, start_utc):
+    """Existing active class at the same branch + start time for the same program.
+    Returns (occurrence or None, error or None)."""
+    if not (branch and tmpl and start_utc):
+        return None, None
+    cands = list(ClassOccurrence.objects.using(db_alias).filter(branch=branch, start_at=start_utc)
+                 .exclude(status__in=INACTIVE_OCC_STATUSES).select_related('class_template'))
+    key = _program_key(tmpl)
+    same_prog = [o for o in cands if _program_key(o.class_template) == key]
+    if len(same_prog) == 1:
+        return same_prog[0], None
+    if len(same_prog) > 1:
+        exact = [o for o in same_prog if o.class_template_id == tmpl.id]
+        if len(exact) == 1:
+            return exact[0], None
+        return None, f'{len(same_prog)} classes of this program already at this time - fix in the calendar'
+    return None, None
+
+
+def _active_bookings(db_alias, occ):
+    from .models_bookings import Booking
+    return Booking.objects.using(db_alias).filter(
+        occurrence=occ, status__in=['CONFIRMED', 'RESERVED']).count()
+
+
+def _lead_trainer_id(db_alias, occ):
+    a = (ClassOccurrenceTrainer.objects.using(db_alias)
+         .filter(occurrence=occ, trainer_role='LEAD').exclude(status__in=['CANCELLED', 'REPLACED']).first())
+    return a.trainer_profile_id if a else None
+
+
+def _set_lead_trainer(db_alias, occ, tp):
+    try:
+        a = (ClassOccurrenceTrainer.objects.using(db_alias)
+             .filter(occurrence=occ, trainer_role='LEAD').exclude(status__in=['CANCELLED', 'REPLACED']).first())
+        if a:
+            if a.trainer_profile_id != tp.id:
+                a.trainer_profile = tp
+                a.save(using=db_alias, update_fields=['trainer_profile'])
+        else:
+            ClassOccurrenceTrainer.objects.using(db_alias).create(
+                occurrence=occ, trainer_profile=tp, trainer_role='LEAD', status='ASSIGNED')
+        return True
+    except Exception:
+        return False
+
+
+def _style(ws, widths):
+    from openpyxl.styles import Font, PatternFill
+    fill = PatternFill('solid', fgColor='E8EEF7')
+    for c in ws[1]:
+        c.font = Font(bold=True)
+        c.fill = fill
+    for i, w in enumerate(widths):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(i + 1)].width = w
+    ws.freeze_panes = 'A2'

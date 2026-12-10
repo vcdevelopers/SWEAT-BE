@@ -319,17 +319,23 @@ class ClassVideoBulkImportService:
                    '', 3, 'Legs', 'DB'])
         _style_header(ws, [12, 14, 14, 36, 30, 9, 24, 24])
 
-        ref = wb.create_sheet('Reference')
-        ref.append(['Program (use in column B)', 'Class Types (use in column C)'])
+        from .services_class_bulk_import import _lookup_sheet
         prog_names = [code.title() for code in sorted(cats)]
-        for i in range(max(len(prog_names), len(CLASS_TYPES))):
-            ref.append([prog_names[i] if i < len(prog_names) else '',
-                        (CLASS_TYPES[i] if CLASS_TYPES[i] == 'DTP' else CLASS_TYPES[i].title()) if i < len(CLASS_TYPES) else ''])
-        ref.append([])
-        ref.append(['One row per date + program + class type. If a video already exists for that '
-                    'date/program/type it is replaced, not added again, and all classes of that type on '
-                    'that date get the new link. Required: Date, Program, Class Type, Video Link.'])
-        _style_header(ref, [28, 30])
+        types = [t if t == 'DTP' else t.title() for t in CLASS_TYPES]
+        n = max(len(prog_names), len(types))
+        _lookup_sheet(wb, 'Lookup - Programs & Types', ['Program (column B)', 'Class Type (column C)'],
+                      [[prog_names[i] if i < len(prog_names) else '', types[i] if i < len(types) else ''] for i in range(n)],
+                      [28, 30])
+        hp = wb.create_sheet('Help')
+        for line in [
+            'Only the first sheet (Videos) is uploaded. The "Lookup" sheet is for help only.',
+            'One row per date + program + class type. Required: Date, Program, Class Type, Video Link.',
+            'If a video already exists for that date/program/type it is replaced, not added again, and all classes '
+            'of that type on that date get the new link.',
+            'Delete the example rows in the Videos sheet before uploading.',
+        ]:
+            hp.append([line])
+        hp.column_dimensions['A'].width = 120
         buf = io.BytesIO()
         wb.save(buf)
         return buf.getvalue()

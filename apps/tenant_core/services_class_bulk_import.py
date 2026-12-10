@@ -348,29 +348,40 @@ class ClassScheduleBulkImportService:
                        st, en, (t.default_capacity if t else 10) or 10, (t.default_trial_capacity if t else 2) or 0])
         _style(ws, [12, 18, 38, 24, 38, 20, 12, 11, 11, 10, 13])
 
-        rb = wb.create_sheet('Branches')
-        rb.append(['Branch Name', 'Branch ID'])
-        for b in sorted(branches, key=lambda b: b.name or ''):
-            rb.append([b.name, str(b.id)])
-        _style(rb, [28, 38])
-        rc = wb.create_sheet('Classes List')
-        rc.append(['Class Name', 'Class ID', 'Program', 'Category', 'Default Capacity', 'Classes scheduled (last 30 days on)'])
-        for t in sorted(all_templates, key=lambda t: ((t.name or '').lower(), -usage.get(t.id, 0))):
-            rc.append([t.name, str(t.id), t.program.name if t.program else '',
-                       t.category.name if t.category else '', t.default_capacity, usage.get(t.id, 0)])
-        _style(rc, [30, 38, 22, 18, 16, 20])
-        rt = wb.create_sheet('Trainers')
-        rt.append(['Trainer Name', 'Trainer ID'])
-        for tp in sorted([t for t in trainers if tr_usage.get(t.id, 0)] or trainers, key=lambda x: _trainer_name(x).lower()):
-            rt.append([_trainer_name(tp), getattr(tp, 'trainer_code', '') or str(tp.id)])
-        _style(rt, [28, 16])
-        rn = wb.create_sheet('Notes')
+        # Lookup sheets: help only (never uploaded - only the first sheet is read).
+        # One row per name: the system has several branches/classes with the same name;
+        # the listed ID is the one in use, which is also what a name-only row resolves to.
+        def _pick(items, name_of, score):
+            best = {}
+            for it in items:
+                k = (name_of(it) or '').strip().lower()
+                if k and (k not in best or score(it) > score(best[k])):
+                    best[k] = it
+            return sorted(best.values(), key=lambda it: (name_of(it) or '').strip().lower())
+
+        _lookup_sheet(wb, 'Lookup - Branches', ['Branch Name', 'Branch ID'],
+                      [[b.name, str(b.id)] for b in _pick(branches, lambda b: b.name, lambda b: b_usage.get(b.id, 0))],
+                      [28, 40])
+        _lookup_sheet(wb, 'Lookup - Classes', ['Class Name', 'Class ID', 'Program', 'Category', 'Default Capacity'],
+                      [[t.name, str(t.id), t.program.name if t.program else '', t.category.name if t.category else '',
+                        t.default_capacity]
+                       for t in _pick(all_templates, lambda t: t.name,
+                                      lambda t: (usage.get(t.id, 0), 1 if t.program_id else 0, 1 if t.category_id else 0))],
+                      [30, 40, 22, 18, 16])
+        tr_list = [t for t in trainers if tr_usage.get(t.id, 0)] or trainers
+        _lookup_sheet(wb, 'Lookup - Trainers', ['Trainer Name', 'Trainer ID'],
+                      [[_trainer_name(tp), getattr(tp, 'trainer_code', '') or str(tp.id)]
+                       for tp in _pick(tr_list, _trainer_name, lambda tp: tr_usage.get(tp.id, 0))],
+                      [28, 16])
+        rn = wb.create_sheet('Help')
         for line in [
+            'Only the first sheet (Classes) is uploaded. The "Lookup" sheets are for help only - copy IDs from them.',
             'One row per class session. Times are IST (24h like 20:00, or 8:00 PM).',
             'Branch, Class and Trainer: the ID is used first, the name if the ID is blank.',
             'If a class already exists at the same branch, date and start time for the same program, '
             'it is updated (class, end time, capacity, trainer) - not added again.',
             'Leave Capacity / Trial Capacity blank to keep the current value (or the class default for new ones).',
+            'Delete the example rows in the Classes sheet before uploading.',
         ]:
             rn.append([line])
         rn.column_dimensions['A'].width = 120
@@ -460,6 +471,30 @@ def _set_lead_trainer(db_alias, occ, tp):
         return True
     except Exception:
         return False
+
+
+LOOKUP_BANNER = 'Lookup list for help only - copy the ID you need into the upload sheet. This sheet is NOT uploaded.'
+
+
+def _lookup_sheet(wb, title, headers, rows, widths):
+    """A help-only sheet: a banner row saying so, then the header and rows."""
+    from openpyxl.styles import Font, PatternFill
+    ws = wb.create_sheet(title)
+    ws.append([LOOKUP_BANNER])
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=max(len(headers), 2))
+    ws['A1'].font = Font(italic=True, bold=True, color='7A4B00')
+    ws['A1'].fill = PatternFill('solid', fgColor='FFF4CC')
+    ws.append(headers)
+    hdr_fill = PatternFill('solid', fgColor='E8EEF7')
+    for c in ws[2]:
+        c.font = Font(bold=True)
+        c.fill = hdr_fill
+    for r in rows:
+        ws.append(r)
+    for i, w in enumerate(widths):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(i + 1)].width = w
+    ws.freeze_panes = 'A3'
+    return ws
 
 
 def _style(ws, widths):

@@ -6040,10 +6040,13 @@ class MobileLeadCaptureView(APIView):
             program_id = data.get('interested_program_id') or data.get('program_id')
             program_name = data.get('interested_in') or data.get('program_name')
             program = None
+            _progs = Program.objects.using(alias).filter(status='ACTIVE', organization=org)
             if program_id:
-                program = Program.objects.using(alias).filter(id=program_id, status='ACTIVE').first()
+                program = _progs.filter(id=program_id).first()
             if not program and program_name:
-                program = Program.objects.using(alias).filter(name__icontains=program_name, status='ACTIVE').first()
+                # exact name first, then partial - only this studio's active programs
+                program = (_progs.filter(name__iexact=program_name.strip()).first()
+                           or _progs.filter(name__icontains=program_name.strip()).order_by('display_order', 'name').first())
 
             # Resolve Lead Source
             source_code = data.get('lead_source') or 'MOBILE_APP'

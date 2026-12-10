@@ -265,7 +265,12 @@ def _resolve_legacy_package(planname, max_s, tenant_alias):
         prog_name = _LEGACY_PLAN_PROGRAM.get(name)
         if not prog_name:
             return None
-        prog = Program.objects.using(tenant_alias).filter(name__iexact=prog_name).first()
+        from django.db.models import Case, When, IntegerField
+        # prefer the ACTIVE program of the ACTIVE studio org (old copies share the name)
+        prog = (Program.objects.using(tenant_alias).filter(name__iexact=prog_name)
+                .order_by(Case(When(status='ACTIVE', then=0), default=1, output_field=IntegerField()),
+                          Case(When(organization__status='ACTIVE', then=0), default=1, output_field=IntegerField()))
+                .first())
         if not prog:
             return None
         pkgs = list(Package.objects.using(tenant_alias).filter(program=prog, status='ACTIVE'))

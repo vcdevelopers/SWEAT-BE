@@ -3408,6 +3408,8 @@ class BookingWaitlistAttendanceService:
         occurrence_id=None,
         user_profile=None,
         db_alias: str = None,
+        include_trials: bool = True,
+        sync_legacy: bool = True,
     ) -> dict:
         """
         Automated Attendance Lifecycle & Reconciliation:
@@ -3488,7 +3490,7 @@ class BookingWaitlistAttendanceService:
                 # who actually attended is never falsely marked NO_SHOW. Falls back to NO_SHOW on
                 # any sync failure (no worse than before).
                 try:
-                    _ref = getattr(b.user_profile, 'legacy_reference', None) or ''
+                    _ref = (getattr(b.user_profile, 'legacy_reference', None) or '') if sync_legacy else ''
                     if _ref.startswith('user:'):
                         _luid = int(_ref.split(':', 1)[1])
                         if _luid not in _synced_member_uids:
@@ -3519,6 +3521,12 @@ class BookingWaitlistAttendanceService:
                         db_alias=alias,
                     )
                     reconciled_no_show += 1
+
+        if not include_trials:
+            return {
+                'reconciled_no_show': reconciled_no_show,
+                'reconciled_attended': reconciled_attended,
+            }
 
         # Reconcile un-attended past TrialBookings
         from .models_crm import TrialBooking

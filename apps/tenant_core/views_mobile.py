@@ -3050,9 +3050,12 @@ class MobileMyBookingsView(APIView):
         # Trigger automatic attendance lifecycle reconciliation
         try:
             from .services_bookings import BookingWaitlistAttendanceService
+            # Member-scoped: the studio-wide past-trial sweep runs from the CRM attendance
+            # list, not on every member's "My bookings" open.
             BookingWaitlistAttendanceService.reconcile_past_occurrences_attendance(
                 user_profile=profile,
                 db_alias=alias,
+                include_trials=False,
             )
         except Exception:
             pass
@@ -3077,6 +3080,7 @@ class MobileMyBookingsView(APIView):
         upcoming = []
         waitlisted = []
         past = []
+        _policy_cache = {}
 
         for b in bookings:
             occ = b.occurrence
@@ -3096,7 +3100,10 @@ class MobileMyBookingsView(APIView):
 
             from .services_booking_policy import BookingPolicyService
             org = occ.class_template.category.organization if (occ and occ.class_template and occ.class_template.category) else getattr(branch, 'organization', None)
-            bp = BookingPolicyService.get_effective_policy(org, branch=branch, db_alias=alias) if org else {}
+            _pk = (getattr(org, 'id', None), getattr(branch, 'id', None))
+            if _pk not in _policy_cache:
+                _policy_cache[_pk] = BookingPolicyService.get_effective_policy(org, branch=branch, db_alias=alias) if org else {}
+            bp = _policy_cache[_pk]
 
             diff_minutes = int((occ.start_at - now).total_seconds() / 60) if (occ and occ.start_at) else 9999
             cutoff_hours = bp.get('cancellation_cutoff_hours', 2)

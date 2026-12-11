@@ -124,21 +124,36 @@ def member_profile_for_lead(alias, lead):
     return conv.user_profile if conv else None
 
 
+_TRIAL_PROGRAMS_CACHE = {}
+_TRIAL_PROGRAMS_TTL = 60  # seconds - the answer is the same for every lead/member of the org
+
+
 def trial_enabled_program_ids(alias, organization) -> set:
     """Program ids that currently offer trials (template default cap > 0, or an
-    occurrence trial_capacity override > 0). Used so account-level 'can book a trial'
-    flags stay true while the person still has an un-trialed program to try."""
+    occurrence trial_capacity override > 0 on a class today or later). Used so account-level
+    'can book a trial' flags stay true while the person still has an un-trialed program to try.
+
+    Cached per (db, org) for 60s: the CRM lead list called this once PER LEAD and the
+    occurrence scan covered every class ever scheduled (~1s each) -> 20 leads took ~20s."""
+    import time as _time
     from .models_classes import ClassTemplate
+    org_id = getattr(organization, 'id', organization)
+    key = (alias, str(org_id))
+    hit = _TRIAL_PROGRAMS_CACHE.get(key)
+    if hit and _time.monotonic() - hit[0] < _TRIAL_PROGRAMS_TTL:
+        return set(hit[1])
     pids = set(
         ClassTemplate.objects.using(alias)
         .filter(organization=organization, default_trial_capacity__gt=0, program__isnull=False)
-        .values_list('program_id', flat=True)
+        .values_list('program_id', flat=True).distinct()
     )
     pids |= set(
         ClassOccurrence.objects.using(alias)
-        .filter(class_template__organization=organization, trial_capacity__gt=0, class_template__program__isnull=False)
-        .values_list('class_template__program_id', flat=True)
+        .filter(class_template__organization=organization, trial_capacity__gt=0,
+                class_template__program__isnull=False, occurrence_date__gte=timezone.localdate())
+        .values_list('class_template__program_id', flat=True).distinct()
     )
+    _TRIAL_PROGRAMS_CACHE[key] = (_time.monotonic(), frozenset(pids))
     return pids
 
 

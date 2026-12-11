@@ -531,13 +531,9 @@ class ImportSerializer(serializers.ModelSerializer):
                                 else:
                                     phone = None
 
-            contact = Q()
-            if email:
-                contact |= Q(email_normalized=email)
-            if phone:
-                contact |= Q(phone_normalized=phone)
-            if contact:
-                lead = Lead.objects.using(alias).filter(organization_id=obj.organization_id).filter(contact).first()
+            if email or phone:
+                from .services_crm import leads_matching_contact
+                lead = leads_matching_contact(Lead.objects.using(alias).filter(organization_id=obj.organization_id), phone, email).first()
 
         if lead:
             from .security_utils import mask_phone_if_restricted

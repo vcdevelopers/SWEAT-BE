@@ -512,10 +512,8 @@ class MobileRegisterView(APIView):
                     defaults={'name': 'Mobile App', 'source_type': 'MOBILE_APP', 'status': 'ACTIVE'}
                 )
 
-                lead = Lead.objects.using(alias).filter(
-                    models.Q(email_normalized__iexact=email) |
-                    (models.Q(phone_normalized=phone) if phone else models.Q(pk=None))
-                ).first()
+                from .services_crm import leads_matching_contact
+                lead = leads_matching_contact(Lead.objects.using(alias), phone, email).order_by('-created_at').first()
 
                 # Extract all lead form fields from intake
                 extra_lead_data = {}
@@ -6072,10 +6070,8 @@ class MobileLeadCaptureView(APIView):
                 extra_fields['interested_program'] = program
 
             # Auto-create or update CRM Lead
-            lead = Lead.objects.using(alias).filter(
-                models.Q(email_normalized__iexact=email) if email else models.Q(pk=None) |
-                (models.Q(phone_normalized=phone) if phone else models.Q(pk=None))
-            ).first()
+            from .services_crm import leads_matching_contact
+            lead = leads_matching_contact(Lead.objects.using(alias), phone, email).order_by('-created_at').first()
 
             if not lead:
                 lead = CRMLeadService.create_lead(

@@ -1208,23 +1208,8 @@ class LeadViewSet(viewsets.ModelViewSet):
         if not phone and not email:
             return Response({'has_duplicate': False, 'matches': []})
 
-        q = Q()
-        if phone:
-            from .services_crm import validate_lead_phone
-            try:
-                norm_phone = validate_lead_phone(phone, required=False)
-                if norm_phone:
-                    q |= Q(phone_normalized=norm_phone)
-            except Exception:
-                pass
-            q |= Q(phone_normalized=phone)
-            clean_digits = re.sub(r'\D', '', phone)
-            if len(clean_digits) == 10:
-                q |= Q(phone_normalized=f"+91{clean_digits}") | Q(phone_normalized=clean_digits)
-        if email:
-            q |= Q(email_normalized=email)
-
-        qs = Lead.objects.using(alias).filter(organization=org).filter(q).select_related('branch', 'assigned_sales_user')
+        from .services_crm import leads_matching_contact
+        qs = leads_matching_contact(Lead.objects.using(alias).filter(organization=org), phone, email).select_related('branch', 'assigned_sales_user')
         if exclude_id:
             qs = qs.exclude(id=exclude_id)
 

@@ -513,12 +513,9 @@ def _apply_mapping(event, mapping, alias, actor_user, is_live: bool = False):
         event.error_message = 'Mapped lead data was rejected: Either a valid 10-digit mobile number or email address is required.'
         return
 
-    contact = Q()
-    if email:
-        contact |= Q(email_normalized=email)
-    if phone:
-        contact |= Q(phone_normalized=phone)
-    if (email or phone) and mapping.repeat_policy == 'REVIEW' and Lead.objects.using(alias).filter(organization_id=event.organization_id).filter(contact).exists():
+    from .services_crm import leads_matching_contact
+    if (email or phone) and mapping.repeat_policy == 'REVIEW' and leads_matching_contact(
+            Lead.objects.using(alias).filter(organization_id=event.organization_id), phone, email).exists():
         event.status, event.error_code, event.error_message = 'NEEDS_REVIEW', 'EXISTING_CONTACT', 'This contact already has a lead. The new enquiry is retained here. Review it before changing the repeat-enquiry policy and retrying.'
         return
 

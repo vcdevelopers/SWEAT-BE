@@ -168,6 +168,38 @@ def validate_lead_email(email: Optional[str], required: bool = False) -> Optiona
     return cleaned.lower()
 
 
+def phone_match_key(phone) -> Optional[str]:
+    """Last 10 digits of a phone in ANY format (+91..., 91..., 0..., spaces, dashes).
+    None for missing/too-short numbers and placeholders like 0000000000."""
+    digits = re.sub(r'\D', '', str(phone or ''))
+    if len(digits) < 10:
+        return None
+    key = digits[-10:]
+    if len(set(key)) == 1:
+        return None
+    return key
+
+
+def leads_matching_contact(qs, phone=None, email=None):
+    """Narrow a Lead queryset to leads with the same phone (compared digits-only, so
+    '+919004708143', '9004708143', '09004708143', '91-9004-708143' all match) or the same email.
+    Use this everywhere a lead is looked up by contact, so repeat enquiries never create
+    a duplicate just because the old lead's number was stored in a different format."""
+    from django.db.models import Func, F, Value, CharField
+    key = phone_match_key(phone)
+    mail = (email or '').strip().lower()
+    if not key and not mail:
+        return qs.none()
+    q = Q()
+    if key:
+        qs = qs.annotate(_phone_digits=Func(F('phone_normalized'), Value('[^0-9]'), Value(''), Value('g'),
+                                            function='regexp_replace', output_field=CharField()))
+        q |= Q(_phone_digits__endswith=key)
+    if mail:
+        q |= Q(email_normalized__iexact=mail)
+    return qs.filter(q)
+
+
 def validate_lead_phone(phone: Optional[str], required: bool = True) -> Optional[str]:
     """
     Validates and normalizes an Indian mobile phone number to canonical E.164 (+91XXXXXXXXXX).
@@ -252,21 +284,8 @@ class CRMLeadService:
             # instead, update the existing Lead and log a new activity/touchpoint in their timeline.
             existing_lead = None
             if deduplicate and (phone or email):
-                contact_q = Q()
-                if phone:
-                    contact_q |= Q(phone_normalized=phone)
-                    clean_digits = re.sub(r'\D', '', str(phone))
-                    if len(clean_digits) >= 10:
-                        last10 = clean_digits[-10:]
-                        contact_q |= Q(phone_normalized=f"+91{last10}") | Q(phone_normalized=last10) | Q(phone_normalized__endswith=last10)
-                if email:
-                    clean_email = email.strip().lower()
-                    contact_q |= Q(email_normalized=clean_email)
-
                 existing_lead = (
-                    Lead.objects.using(alias)
-                    .filter(organization=organization)
-                    .filter(contact_q)
+                    leads_matching_contact(Lead.objects.using(alias).filter(organization=organization), phone, email)
                     .order_by('-created_at')
                     .first()
                 )

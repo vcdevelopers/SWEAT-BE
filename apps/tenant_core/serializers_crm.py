@@ -301,7 +301,10 @@ class LeadSerializer(serializers.ModelSerializer):
                 can_book_trial_reason = None
 
             data['action_eligibility'] = {
-                'can_move_stage': not is_lost,
+                # Lost / Not-interested leads are closed but can be REOPENED (the CRM offers
+                # "Reopen Lead" / "click any stage to reactivate"). Returning False here made the
+                # UI refuse the reopen with a misleading "already converted" message.
+                'can_move_stage': True,
                 'can_book_trial': can_book_trial,
                 'can_book_trial_reason': can_book_trial_reason,
                 'can_convert': not is_lost,

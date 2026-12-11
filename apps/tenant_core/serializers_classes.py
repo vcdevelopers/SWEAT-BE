@@ -238,7 +238,7 @@ class ClassScheduleRuleSerializer(serializers.ModelSerializer):
             'id', 'class_template', 'class_name', 'category', 'category_name', 'category_code',
             'program', 'program_name', 'branch', 'branch_name',
             'recurrence_type', 'days_of_week', 'start_time', 'end_time',
-            'valid_from', 'valid_until', 'delivery_mode', 'capacity_override',
+            'valid_from', 'valid_until', 'delivery_mode', 'title_override', 'capacity_override',
             'trial_capacity_override', 'waitlist_capacity_override', 'status',
             'created_at', 'updated_at'
         ]
@@ -246,6 +246,8 @@ class ClassScheduleRuleSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
+        if getattr(instance, 'title_override', None) and instance.title_override.strip():
+            ret['class_name'] = instance.title_override.strip()
         raw_days = ret.get('days_of_week')
         if not raw_days:
             ret['days_of_week'] = []
@@ -622,9 +624,11 @@ class ClassOccurrenceSerializer(serializers.ModelSerializer):
             or ret.get('class_name')
             or 'Class Session'
         )
-        ret['class_name'] = tmpl_name
+        custom_title = (getattr(instance, 'title_override', None) or '').strip()
+        ret['class_name'] = custom_title or tmpl_name
         ret['template_name'] = tmpl_name
         ret['class_template_name'] = tmpl_name
+        ret['title_override'] = custom_title
 
         trainers_list = ret.get('trainers') or []
         lead_t = next((t.get('trainer_name') for t in trainers_list if t.get('trainer_name') and t.get('trainer_name') != 'Trainer'), None)
@@ -798,7 +802,7 @@ class ClassOccurrenceSerializer(serializers.ModelSerializer):
             'id', 'class_template', 'class_name', 'category', 'category_name', 'category_code',
             'program', 'program_name', 'schedule_rule', 'branch', 'branch_name',
             'branch_latitude', 'branch_longitude', 'branch_geofence_radius_meters', 'branch_geofence_enforcement',
-            'occurrence_date', 'start_at', 'end_at', 'start_time', 'end_time', 'delivery_mode',
+            'occurrence_date', 'start_at', 'end_at', 'start_time', 'end_time', 'delivery_mode', 'title_override',
             'online_provider', 'online_join_url', 'capacity', 'trial_capacity',
             'waitlist_capacity', 'booking_open_at', 'booking_close_at',
             'cancellation_cutoff_at', 'status', 'is_manual', 'is_override',

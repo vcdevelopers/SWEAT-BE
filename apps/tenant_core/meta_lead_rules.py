@@ -44,6 +44,11 @@ def normalize_field_data(field_data):
         raise ValueError('Provide at most 100 form answers.')
     answers = {}
     for item in field_data:
+        # Meta adds informational entries with no answer (e.g. {"name": "inbox_url"} on
+        # Messenger-enabled forms). They carry no data - skip them instead of rejecting the
+        # whole lead (75 real enquiries were lost to this).
+        if isinstance(item, dict) and set(item) <= {'name', 'values'} and not item.get('values'):
+            continue
         if not isinstance(item, dict) or set(item) != {'name', 'values'}:
             raise ValueError('Each answer must contain name and values only.')
         name, values = item['name'], item['values']

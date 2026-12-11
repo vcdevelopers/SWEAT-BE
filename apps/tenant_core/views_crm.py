@@ -4938,6 +4938,8 @@ class InAppNotificationViewSet(viewsets.ModelViewSet):
         alias = _get_db(self.request)
         org = _get_org(self.request)
         user = self.request.user
+        from .services_renewal_alerts import generate_renewal_and_followup_alerts
+        generate_renewal_and_followup_alerts(alias, org)
         qs = InAppNotification.objects.using(alias).filter(user=user)
         if org:
             qs = qs.filter(organization=org)

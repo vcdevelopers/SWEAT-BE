@@ -492,6 +492,29 @@ class VobizInboundWebhookView(APIView):
                     'caller_type': caller_type,
                 })
 
+            try:
+                from .services_renewal_alerts import create_dedup_notification, resolve_alert_recipients
+                _alias = get_tenant_db_alias() or 'default'
+                assigned_agent = getattr(session.lead, 'assigned_to', None) if session.lead else None
+                branch_obj = getattr(session.lead, 'branch', None) if session.lead else None
+                recipients = resolve_alert_recipients(_alias, org, assigned_user=assigned_agent, branch=branch_obj)
+                caller_label = session.user_phone_number or 'Unknown caller'
+                deep_link = f"/crm/leads?leadId={session.lead_id}" if session.lead_id else "/crm/call-logs"
+                for recipient in recipients:
+                    create_dedup_notification(
+                        alias=_alias,
+                        org=org,
+                        user=recipient,
+                        notification_type='MISSED_CALL',
+                        title=f"Missed Call: {caller_label}",
+                        message=f"Missed inbound call from {caller_label}. Tap to view and call back.",
+                        deep_link=deep_link,
+                        idempotency_key=f"missed_call:{session.id}",
+                        data={'session_id': str(session.id), 'caller_phone': caller_label},
+                    )
+            except Exception as mc_err:
+                logger.warning("Failed to create missed-call notification: %s", mc_err)
+
             org_label = (org.name if org and getattr(org, 'name', None) else "our team")
             xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
@@ -1077,6 +1100,32 @@ class CallDispositionView(APIView):
                     except Exception as parse_err:
                         logger.warning("Could not parse followup date %s: %s", followup_date_str, parse_err)
 
+
+            # Sync renewal_followup_at & renewal_assigned_to on matching member UserProfile
+            req_member_id = request.data.get('member_id')
+            if followup_date_str and (req_member_id or phone_to_check):
+                try:
+                    fu_dt = datetime.fromisoformat(followup_date_str.replace('Z', '+00:00'))
+                    if timezone.is_naive(fu_dt):
+                        fu_dt = timezone.make_aware(fu_dt, timezone.get_current_timezone())
+                    member_profile = None
+                    if req_member_id:
+                        member_profile = UserProfile.objects.using(_alias).filter(id=req_member_id).first()
+                    if not member_profile and phone_to_check:
+                        clean_p = ''.join(ch for ch in phone_to_check if ch.isdigit())
+                        if len(clean_p) >= 7:
+                            member_profile = UserProfile.objects.using(_alias).filter(
+                                user__phone__icontains=clean_p[-10:]
+                            ).first()
+                    if member_profile:
+                        m_fields = ['renewal_followup_at']
+                        member_profile.renewal_followup_at = fu_dt
+                        if not member_profile.renewal_assigned_to and getattr(user, 'is_authenticated', False):
+                            member_profile.renewal_assigned_to = user
+                            m_fields.append('renewal_assigned_to')
+                        member_profile.save(using=_alias, update_fields=m_fields)
+                except Exception as fu_sync_err:
+                    logger.warning("Could not sync renewal_followup_at: %s", fu_sync_err)
 
             # Check for automated or requested WhatsApp follow-up
             send_whatsapp = bool(request.data.get('send_whatsapp', False))

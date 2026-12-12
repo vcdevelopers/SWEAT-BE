@@ -1899,6 +1899,7 @@ class MobileScheduleView(APIView):
 
         # Filter by category/format (accepts UUID, code, or name, robust to 'all')
         category_param = request.query_params.get('category') or category_id
+        _explicit_category = bool(category_param and str(category_param).lower() != 'all')
         if category_param and str(category_param).lower() != 'all':
             import uuid
             try:
@@ -1925,7 +1926,10 @@ class MobileScheduleView(APIView):
         # Filter schedule occurrences by member's purchased program package(s), unless holding an Elite credit wallet
         if selected_program_id and str(selected_program_id).lower() != 'all':
             qs = qs.filter(class_template__program_id=selected_program_id)
-        elif purchased_program_ids and not is_credit_based_user:
+        elif purchased_program_ids and not is_credit_based_user and not _explicit_category:
+            # An explicitly chosen category (e.g. a Bootcamp member opening Recovery or Pilates to
+            # book a free trial) is shown as asked; per-class can_book / can_book_trial_for_me
+            # tell the app whether it is bookable from the pack or as a trial.
             # Credit/Elite members (CREDIT_WALLET) spend a universal credit and can book ANY class in
             # any category, so they are NEVER category-restricted — they see every category & class.
             # For non-credit members, restrict to their purchased program's CATEGORY code.
@@ -2230,6 +2234,24 @@ class MobileScheduleView(APIView):
                         ineligible_reason = None
                 else:
                     # Session-based membership
+                    # Same pack/category rule as booking time (services_bookings CATEGORY_MISMATCH):
+                    # only Elite crosses categories, unless a package access rule allows it.
+                    _cat_mismatch_reason = None
+                    try:
+                        from .services_bookings import is_matching_program_category
+                        _occ_prog = getattr(template, 'program', None) if template else None
+                        _occ_cat = (getattr(template, 'category', None) if template else None) or (getattr(_occ_prog, 'category', None) if _occ_prog else None)
+                        _mem_prog = eff_mem.program or (eff_mem.package.program if eff_mem.package else None)
+                        _mem_cat = getattr(_mem_prog, 'category', None) if _mem_prog else None
+                        if _mem_cat and _occ_cat and not is_matching_program_category(_mem_cat, _occ_cat, _mem_prog, _occ_prog):
+                            _acc = BookingWaitlistAttendanceService.resolve_package_class_access(eff_mem.package_version, occ, db_alias=alias)
+                            if not _acc.get('allowed', False) or not _acc.get('rule'):
+                                _cat_mismatch_reason = (
+                                    f"Your '{eff_mem.package.name if eff_mem.package else 'membership'}' pack belongs to "
+                                    f"'{_mem_cat.name}' and cannot be used for '{_occ_cat.name}' classes. "
+                                    f"Only Elite packages have cross-category booking privileges.")
+                    except Exception:
+                        logger.warning('schedule category check failed', exc_info=True)
                     eff_cross_branch = bool(
                         eff_mem.home_branch_id and occ.branch_id and str(eff_mem.home_branch_id) != str(occ.branch_id)
                         and str(occ.branch_id) not in member_home_branch_ids
@@ -2256,6 +2278,11 @@ class MobileScheduleView(APIView):
                         is_included = (str(template.id) in ver_included_ids) if (ver_included_ids is not None and template) else True
                         if not is_included and template:
                             ineligible_reason = f"Class '{template.name}' is not included in package version {eff_mem.package_version.version_number if (eff_mem and eff_mem.package_version) else 1}."
+                    if _cat_mismatch_reason:
+                        is_included = False
+                        ineligible_reason = _cat_mismatch_reason
+                        can_raise_ticket = False
+                        can_purchase_passport = False
 
                 if is_included and eff_mem and occ.start_at:
                     eff_adv_days = BookingWaitlistAttendanceService.get_effective_advance_booking_days(

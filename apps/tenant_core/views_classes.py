@@ -1592,16 +1592,9 @@ class ClassOccurrenceViewSet(viewsets.ModelViewSet):
         occurrence.save(using=alias, update_fields=['online_join_url', 'online_provider'])
 
         # Create or fetch ClassContentItem bridge for this video
-        content_item, _ = ClassContentItem.objects.using(alias).get_or_create(
-            organization=org,
-            external_url=workout_item.video_url,
-            defaults={
-                'title': workout_item.movement_name,
-                'description': workout_item.description,
-                'content_type': 'VIDEO',
-                'status': 'ACTIVE',
-            }
-        )
+        from .services_class_video_bulk_import import content_item_for_url
+        content_item = content_item_for_url(alias, org, workout_item.video_url,
+                                            workout_item.movement_name, workout_item.description)
 
         from .models_users import TenantUser
         assigned_user = request.user if hasattr(request, 'user') and request.user.is_authenticated and isinstance(request.user, TenantUser) else None
@@ -1776,16 +1769,20 @@ class ClassOccurrenceViewSet(viewsets.ModelViewSet):
         if isinstance(manual_equip, str):
             manual_equip = [e.strip() for e in re.split(r'[,+/&|]', manual_equip) if e.strip()]
 
+        already_set = (occurrence.online_join_url or '').strip() == video_url
         occurrence.online_join_url = video_url
         occurrence.online_provider = 'CUSTOM_URL'
         occurrence.save(using=alias, update_fields=['online_join_url', 'online_provider'])
 
-        # If a direct content assignment exists on this occurrence, keep its external_url in sync as well
+        # Point only THIS class at the new link. Never edit the shared video row: the same row is used by
+        # the same class at other branches, and editing it changed their video too.
         direct_assignment = occurrence.content_assignments.using(alias).select_related('content_item').first()
-        if direct_assignment and direct_assignment.content_item:
-            ci = direct_assignment.content_item
-            ci.external_url = video_url
-            ci.save(using=alias, update_fields=['external_url'])
+        if direct_assignment and direct_assignment.content_item and direct_assignment.content_item.external_url != video_url:
+            from .services_class_video_bulk_import import content_item_for_url
+            direct_assignment.content_item = content_item_for_url(
+                alias, org or direct_assignment.content_item.organization, video_url,
+                direct_assignment.content_item.title, direct_assignment.content_item.description)
+            direct_assignment.save(using=alias, update_fields=['content_item'])
 
         import re
         yt_id = None
@@ -1996,19 +1993,9 @@ class ClassOccurrenceViewSet(viewsets.ModelViewSet):
         # 5. Connect / bridge ClassContentAssignment so trainer screen & app immediately render it
         if workout_item:
             auto_org = org or workout_item.organization
-            # Duplicate rows for the same link exist from older imports; reuse the oldest instead of crashing.
-            content_item = ClassContentItem.objects.using(alias).filter(
-                organization=auto_org, external_url=workout_item.video_url,
-            ).order_by('created_at').first()
-            if content_item is None:
-                content_item = ClassContentItem.objects.using(alias).create(
-                    organization=auto_org,
-                    external_url=workout_item.video_url,
-                    title=workout_item.movement_name,
-                    description=workout_item.description,
-                    content_type='VIDEO',
-                    status='ACTIVE',
-                )
+            from .services_class_video_bulk_import import content_item_for_url
+            content_item = content_item_for_url(alias, auto_org, workout_item.video_url,
+                                                workout_item.movement_name, workout_item.description)
             ClassContentAssignment.objects.using(alias).update_or_create(
                 occurrence=occurrence,
                 defaults={
@@ -2020,7 +2007,9 @@ class ClassOccurrenceViewSet(viewsets.ModelViewSet):
             )
 
         return Response({
-            'message': 'Workout video updated and mapped to Content Studio successfully.',
+            'message': ('This video is already set for this class.' if already_set
+                        else 'Workout video updated and mapped to Content Studio successfully.'),
+            'already_set': already_set,
             'video_url': video_url,
             'external_url': video_url,
             'embed_player_url': embed_player_url,

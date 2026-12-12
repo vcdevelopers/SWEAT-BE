@@ -2523,16 +2523,8 @@ class UniversalImportEngine:
                 # 3. Automatic Calendar Association:
                 # Find matching ClassOccurrences on this date for this category / template
                 if p_date:
-                    content_bridge, _ = ClassContentItem.objects.using(db_alias).get_or_create(
-                        organization=org,
-                        external_url=url_str,
-                        defaults={
-                            'title': item.movement_name,
-                            'description': item.description,
-                            'content_type': 'VIDEO',
-                            'status': 'ACTIVE',
-                        }
-                    )
+                    from .services_class_video_bulk_import import content_item_for_url
+                    content_bridge = content_item_for_url(db_alias, org, url_str, item.movement_name, item.description)
 
                     matching_occs = ClassOccurrence.objects.using(db_alias).filter(
                         occurrence_date=p_date

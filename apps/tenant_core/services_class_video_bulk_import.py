@@ -119,10 +119,7 @@ def stamp_occurrence_video(occ, wod_item, db_alias, org=None, method='SCHEDULED'
         occ.save(using=db_alias, update_fields=['online_join_url', 'online_provider', 'updated_at'])
         changed = True
     org = org or wod_item.organization
-    content_item, _ = ClassContentItem.objects.using(db_alias).get_or_create(
-        organization=org, external_url=url,
-        defaults={'title': wod_item.movement_name, 'description': wod_item.description,
-                  'content_type': 'VIDEO', 'status': 'ACTIVE'})
+    content_item = content_item_for_url(db_alias, org, url, wod_item.movement_name, wod_item.description)
     existing = ClassContentAssignment.objects.using(db_alias).filter(occurrence=occ).first()
     if existing is None or existing.content_item_id != content_item.id:
         ClassContentAssignment.objects.using(db_alias).update_or_create(
@@ -349,3 +346,16 @@ def _style_header(ws, widths):
     for i, w in enumerate(widths):
         ws.column_dimensions[openpyxl.utils.get_column_letter(i + 1)].width = w
     ws.freeze_panes = 'A2'
+
+
+def content_item_for_url(db_alias, org, url, title='', description=''):
+    """One ClassContentItem per (organization, link). The same video is shared by the same class at every
+    branch; older imports left duplicate rows, so reuse the oldest instead of get_or_create (which crashes)."""
+    from .models_classes import ClassContentItem
+    item = ClassContentItem.objects.using(db_alias).filter(
+        organization=org, external_url=url).order_by('created_at').first()
+    if item is None:
+        item = ClassContentItem.objects.using(db_alias).create(
+            organization=org, external_url=url, title=(title or '')[:255], description=description or '',
+            content_type='VIDEO', status='ACTIVE')
+    return item

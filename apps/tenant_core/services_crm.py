@@ -443,6 +443,29 @@ class CRMLeadService:
                         assign_strategy = strat
                         assign_reason = reason_msg or assign_reason
 
+                    # The lead's branch may have no reps (e.g. Sweat Online). If the current owner
+                    # has left (deactivated), don't leave the repeat enquiry with them where no
+                    # active rep can see it: pick from the whole team instead.
+                    _prev_owner = existing_lead.assigned_sales_user
+                    _owner_gone = bool(_prev_owner) and (
+                        getattr(_prev_owner, 'status', 'ACTIVE') != 'ACTIVE' or '.deact' in (getattr(_prev_owner, 'email', '') or '')
+                    )
+                    if (not new_assignee and (_owner_gone or not _prev_owner) and effective_branch is not None
+                            and mode_allowed in ('BOTH', 'AUTO') and strategy != 'MANUAL_ONLY'):
+                        try:
+                            resolved_user, strat, reason_msg = LeadAutoAssignmentService.resolve_assignee(
+                                organization=organization,
+                                branch=None,
+                                db_alias=alias,
+                                exclude_user_ids=[prev_rm_id] if prev_rm_id else None,
+                            )
+                            if resolved_user:
+                                new_assignee = resolved_user
+                                assign_strategy = strat
+                                assign_reason = 'Repeat enquiry: previous owner inactive and no rep at lead branch - assigned from whole team'
+                        except ValidationError:
+                            pass
+
                     if new_assignee and str(new_assignee.id) != prev_rm_id:
                         LeadAssignmentExecutionService.execute_assignment(
                             lead=existing_lead,

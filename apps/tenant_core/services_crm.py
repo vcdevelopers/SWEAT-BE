@@ -2403,6 +2403,16 @@ class CRMLeadService:
             trial._whatsapp_error = str(exc)
             return None
 
+    @staticmethod
+    def _lead_is_converted(lead, alias) -> bool:
+        """True when the lead already became a member (its stage can no longer change)."""
+        if lead is None:
+            return False
+        if lead.current_status == 'CONVERTED' or getattr(lead, 'converted_user_profile_id', None):
+            return True
+        from .models_crm import LeadConversion
+        return LeadConversion.objects.using(alias).filter(lead=lead).exists()
+
     @classmethod
     def confirm_trial(
         cls,
@@ -2429,14 +2439,17 @@ class CRMLeadService:
                 changed_by_user=actor_user,
             )
 
-            cls.transition_lead_status(
-                lead=trial.lead,
-                new_status='TRIAL_CONFIRMED',
-                reason_code='TRIAL_CONFIRMED',
-                reason_text=f"Trial confirmed via {channel}",
-                actor_user=actor_user,
-                db_alias=alias,
-            )
+            # A member's trial in another program (lead already CONVERTED): record the trial
+            # confirmation but leave the member's lead status alone (it can't move off CONVERTED).
+            if not cls._lead_is_converted(trial.lead, alias):
+                cls.transition_lead_status(
+                    lead=trial.lead,
+                    new_status='TRIAL_CONFIRMED',
+                    reason_code='TRIAL_CONFIRMED',
+                    reason_text=f"Trial confirmed via {channel}",
+                    actor_user=actor_user,
+                    db_alias=alias,
+                )
 
             record_business_audit(
                 organization=trial.lead.organization,
@@ -3439,7 +3452,7 @@ class CRMLeadService:
                 'NO_SHOW': 'NO_SHOW',
                 'CONFIRMED': 'TRIAL_CONFIRMED',
             }
-            if new_status in lead_status_map:
+            if new_status in lead_status_map and not cls._lead_is_converted(trial.lead, alias):
                 cls.transition_lead_status(
                     lead=trial.lead,
                     new_status=lead_status_map[new_status],

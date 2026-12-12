@@ -166,6 +166,48 @@ class PulseCubeService:
             return None
 
     @classmethod
+    def record_system_event(cls, *, organization, reason_code, category, status, title, message='',
+                            suggested_fix='', context=None, source='SYSTEM', action='SYSTEM',
+                            db_alias=None, add_count=1):
+        """Record a non-member operational event (Meta form, staff leads...). One row per
+        context['dedupe_key']: repeats increment occurrences. An IGNORED row stays ignored (counted
+        silently); a RESOLVED row is reopened only for a new OPEN problem. Best-effort; never raises."""
+        try:
+            from .models_govern import PulseCubeEvent
+            alias = db_alias or 'default'
+            ctx = dict(context or {})
+            ctx['title'] = title
+            key = ctx.get('dedupe_key')
+            now = timezone.now()
+            existing = None
+            if key:
+                existing = (PulseCubeEvent.objects.using(alias)
+                            .filter(organization=organization, reason_code=reason_code, context__dedupe_key=key)
+                            .order_by('-last_seen_at').first())
+            if existing is not None and (existing.status in ('OPEN', 'AUTO_FIXED', 'IGNORED') or status != 'OPEN'):
+                existing.occurrences_count = (existing.occurrences_count or 0) + max(1, int(add_count or 1))
+                existing.last_seen_at = now
+                existing.message = message or existing.message
+                prev = existing.context if isinstance(existing.context, dict) else {}
+                if 'moved' in ctx and 'moved' in prev and existing.status == 'AUTO_FIXED':
+                    ctx['total_moved'] = int(prev.get('total_moved', prev.get('moved', 0)) or 0) + int(ctx.get('moved') or 0)
+                existing.context = ctx
+                if existing.status == 'RESOLVED' and status == 'AUTO_FIXED':
+                    existing.status = 'AUTO_FIXED'
+                existing.save(using=alias, update_fields=['occurrences_count', 'last_seen_at', 'message', 'context', 'status', 'updated_at'])
+                return existing
+            return PulseCubeEvent.objects.using(alias).create(
+                organization=organization, member_name='', reason_code=reason_code, category=category,
+                action=action, source=source, message=message or '', suggested_fix=suggested_fix or '',
+                context=ctx, status=status, occurrences_count=max(1, int(add_count or 1)),
+                first_seen_at=now, last_seen_at=now,
+                resolved_at=(now if status == 'AUTO_FIXED' else None),
+            )
+        except Exception as exc:
+            logger.warning("PulseCube system event failed (reason=%s): %s", reason_code, exc)
+            return None
+
+    @classmethod
     def resolve(cls, event, user=None, note='', status='RESOLVED', db_alias=None):
         alias = db_alias or 'default'
         event.status = status

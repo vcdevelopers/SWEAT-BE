@@ -381,6 +381,7 @@ class PulseCubeEvent(models.Model):
         ('OPEN', 'Open'),
         ('RESOLVED', 'Resolved'),
         ('IGNORED', 'Ignored'),
+        ('AUTO_FIXED', 'Fixed by system'),
     ]
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='pulsecube_events')

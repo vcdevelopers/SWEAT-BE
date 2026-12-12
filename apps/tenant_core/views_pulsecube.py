@@ -15,6 +15,7 @@ from .views_memberships import _get_db, _get_org
 
 class PulseCubeEventSerializer(serializers.ModelSerializer):
     resolved_by_name = serializers.SerializerMethodField()
+    title = serializers.SerializerMethodField()
 
     class Meta:
         model = PulseCubeEvent
@@ -24,9 +25,13 @@ class PulseCubeEventSerializer(serializers.ModelSerializer):
             'reason_code', 'category', 'action', 'source', 'message',
             'suggested_fix', 'context', 'status', 'occurrences_count',
             'first_seen_at', 'last_seen_at', 'resolved_by_user', 'resolved_by_name',
-            'resolved_at', 'resolution_note', 'created_at', 'updated_at',
+            'resolved_at', 'resolution_note', 'created_at', 'updated_at', 'title',
         ]
         read_only_fields = fields
+
+    def get_title(self, obj):
+        ctx = obj.context if isinstance(obj.context, dict) else {}
+        return obj.member_name or ctx.get('title') or 'Member'
 
     def get_resolved_by_name(self, obj):
         u = obj.resolved_by_user
@@ -55,6 +60,8 @@ class PulseCubeViewSet(viewsets.ReadOnlyModelViewSet):
         'ignore': 'core.users.edit',
         'mark_parq_complete': 'core.users.edit',
         'summary': 'core.users.view',
+        'connect_form': 'core.users.edit',
+        'reassign_leads': 'core.users.edit',
     }
 
     def get_queryset(self):
@@ -79,6 +86,8 @@ class PulseCubeViewSet(viewsets.ReadOnlyModelViewSet):
                 Q(member_name__icontains=search)
                 | Q(member_number__icontains=search)
                 | Q(member_phone__icontains=search)
+                | Q(context__title__icontains=search)
+                | Q(message__icontains=search)
             )
         return qs.order_by('-last_seen_at')
 
@@ -92,13 +101,78 @@ class PulseCubeViewSet(viewsets.ReadOnlyModelViewSet):
         open_qs = base.filter(status='OPEN')
         by_category = list(open_qs.values('category').annotate(count=Count('id')).order_by('-count'))
         by_reason = list(open_qs.values('reason_code').annotate(count=Count('id')).order_by('-count'))
+        latest = base.filter(status__in=['OPEN', 'AUTO_FIXED']).order_by('-created_at')[:10]
         return Response({
             'open_count': open_qs.count(),
             'resolved_count': base.filter(status='RESOLVED').count(),
             'ignored_count': base.filter(status='IGNORED').count(),
+            'auto_fixed_count': base.filter(status='AUTO_FIXED').count(),
             'by_category': by_category,
             'by_reason': by_reason,
+            # Newest items (by creation) - the CRM uses these to alert admins (sound + browser notification).
+            'latest': [{
+                'id': str(e.id), 'title': PulseCubeEventSerializer().get_title(e), 'reason_code': e.reason_code,
+                'category': e.category, 'status': e.status, 'message': e.message, 'created_at': e.created_at,
+            } for e in latest],
         })
+
+    @action(detail=True, methods=['post'], url_path='connect-form')
+    def connect_form(self, request, pk=None):
+        """Admin fix for an unconnected Meta form: create its mapping with the standard settings
+        (optionally a fixed branch) and queue its waiting leads for import."""
+        from .models_meta_leads import MetaLeadImport
+        from .services_ops_automation import connect_meta_form, queue_waiting_imports, _form_field_names, _pick, PHONE_FIELDS, NAME_FIELDS, EMAIL_FIELDS
+        from .services_pulsecube import PulseCubeService
+        from .models import Branch
+        db = _get_db(request)
+        event = PulseCubeEvent.objects.using(db).filter(id=pk).first()
+        ctx = (event.context or {}) if event else {}
+        if not event or not ctx.get('form_id'):
+            return Response({'detail': 'This item is not about a Meta form.'}, status=status.HTTP_400_BAD_REQUEST)
+        imp = MetaLeadImport.objects.using(db).filter(form_id=ctx['form_id']).order_by('-received_at').first()
+        names = _form_field_names(imp) if imp else []
+        fm = {'phone': _pick(names, PHONE_FIELDS, contains='phone') or 'phone_number'}
+        n = _pick(names, NAME_FIELDS, contains='name')
+        e = _pick(names, EMAIL_FIELDS, contains='email')
+        if n: fm['full_name'] = n
+        if e: fm['email'] = e
+        branch = None
+        if request.data.get('branch_id'):
+            branch = Branch.objects.using(db).filter(id=request.data['branch_id'], organization=event.organization).first()
+        try:
+            mapping = connect_meta_form(event.organization, page_id=ctx.get('page_id') or (imp.page_id if imp else ''),
+                                        form_id=ctx['form_id'], name=ctx.get('form_name') or 'Meta form', alias=db,
+                                        field_mappings=fm, branch=branch)
+        except Exception as exc:
+            return Response({'detail': f'Could not connect the form: {exc}'}, status=status.HTTP_400_BAD_REQUEST)
+        queued = queue_waiting_imports(event.organization, ctx['form_id'], db)
+        PulseCubeService.resolve(event, user=request.user, note=f'Form connected; {queued} waiting lead(s) queued for import.', db_alias=db)
+        return Response({'success': True, 'mapping_id': str(mapping.id), 'queued': queued,
+                         'message': f"Form connected. {queued} waiting lead(s) will appear in Leads within 2-3 minutes."})
+
+    @action(detail=True, methods=['post'], url_path='reassign-leads')
+    def reassign_leads(self, request, pk=None):
+        """Admin fix: move the open leads of an inactive staff member (round-robin, or to user_id)."""
+        from .models import TenantUser
+        from .services_ops_automation import reassign_leads_of_owner
+        from .services_pulsecube import PulseCubeService
+        db = _get_db(request)
+        event = PulseCubeEvent.objects.using(db).filter(id=pk).first()
+        ctx = (event.context or {}) if event else {}
+        owner = TenantUser.objects.using(db).filter(id=ctx.get('staff_user_id')).first() if ctx.get('staff_user_id') else None
+        if not event or not owner:
+            return Response({'detail': 'This item is not about a staff member\'s leads.'}, status=status.HTTP_400_BAD_REQUEST)
+        to_user = None
+        if request.data.get('user_id'):
+            to_user = TenantUser.objects.using(db).filter(id=request.data['user_id'], status='ACTIVE').first()
+            if not to_user:
+                return Response({'detail': 'Selected staff member is not active.'}, status=status.HTTP_400_BAD_REQUEST)
+        actor = request.user if getattr(request.user, 'is_authenticated', False) else None
+        moved, not_moved, to = reassign_leads_of_owner(event.organization, owner, db, to_user=to_user, actor_user=actor, record=False)
+        if not_moved == 0:
+            PulseCubeService.resolve(event, user=actor, note=f'{moved} lead(s) reassigned.', db_alias=db)
+        return Response({'success': not_moved == 0, 'moved': moved, 'not_moved': not_moved, 'moved_to': to,
+                         'message': f"{moved} lead(s) moved" + (f", {not_moved} could not be moved (no active rep)." if not_moved else ".")})
 
     def _set_status(self, request, pk, new_status):
         from .services_pulsecube import PulseCubeService

@@ -365,6 +365,20 @@ def process_live_import(organization, event_id, actor_user=None, graph_client=No
                         event.page_id, event.form_id, exc,
                     )
 
+            # Auto-connect new forms with the standard settings (hiring / no-phone forms are left
+            # for an admin and raised in PulseCube).
+            try:
+                from .services_ops_automation import auto_connect_meta_form
+                event.mapping_snapshot = snapshot
+                mapping, _skip_reason = auto_connect_meta_form(organization, event, alias)
+            except Exception as exc:
+                logger.warning("Meta form auto-connect error for form %s: %s", event.form_id, exc)
+                mapping = None
+            if mapping is not None:
+                mapping = MetaLeadMapping.objects.using(alias).select_related(
+                    'lead_source', 'branch', 'fallback_branch', 'assigned_sales_user').get(id=mapping.id)
+
+        if not mapping:
             event.status = 'NEEDS_MAPPING'
             event.error_code = 'MAPPING_MISSING'
             event.error_message = f"No active mapping matches Page '{event.page_id}' and Form '{event.form_id}'. Configure and activate mapping to import."

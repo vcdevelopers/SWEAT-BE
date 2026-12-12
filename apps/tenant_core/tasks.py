@@ -984,3 +984,26 @@ def timewatch_sync_punches_periodic_task(self, tenant_slug: str = 'sweat', **kwa
                 r.delete(lock_key)
             except Exception:
                 pass
+
+
+@shared_task(name='apps.tenant_core.tasks.reassign_inactive_owner_leads_task', max_retries=1, acks_late=True)
+def reassign_inactive_owner_leads_task(tenant_id: str = None, owner_id: str = None, **kwargs) -> dict:
+    """Move open leads owned by inactive/deactivated staff to active reps (PulseCube records it).
+    Called right after a staff account is deactivated (owner_id) and hourly for all tenants."""
+    from .services_ops_automation import sweep_inactive_owner_leads
+    if tenant_id:
+        tenant_ids = [tenant_id]
+    else:
+        try:
+            from apps.master.models import TenantDataSource
+            tenant_ids = list(TenantDataSource.objects.using('default').filter(status='ACTIVE').values_list('tenant_id', flat=True))
+        except Exception:
+            tenant_ids = []
+    out = {}
+    for tid in tenant_ids:
+        try:
+            with tenant_database_context(str(tid)) as db_alias:
+                out[str(tid)] = sweep_inactive_owner_leads(db_alias, only_owner_id=owner_id)
+        except Exception as exc:
+            logger.warning("Inactive-owner lead sweep failed for tenant %s: %s", tid, exc)
+    return out

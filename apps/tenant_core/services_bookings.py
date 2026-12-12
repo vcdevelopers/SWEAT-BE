@@ -105,11 +105,24 @@ def member_program_ids(alias, user_profile) -> set:
         return set()
     from django.utils import timezone as _tz
     from .models_memberships import Membership
-    return set(
-        pid for pid in Membership.objects.using(alias)
+    mems = list(
+        Membership.objects.using(alias)
         .filter(user_profile=user_profile, status__in=['ACTIVE', 'PENDING', 'FROZEN'], end_date__gte=_tz.localdate())
-        .values_list('program_id', flat=True) if pid
+        .values_list('id', 'program_id', 'program__organization_id')
     )
+    pids = {pid for _, pid, _ in mems if pid}
+    # Elite / universal credit packs (CREDIT_WALLET) cover every program, so no free trial anywhere.
+    if mems:
+        from .models_memberships import MembershipEntitlement
+        elite_orgs = set(
+            MembershipEntitlement.objects.using(alias)
+            .filter(membership_id__in=[m for m, _, _ in mems], status='ACTIVE', entitlement_type='CREDIT_WALLET')
+            .values_list('membership__program__organization_id', flat=True)
+        )
+        for org_id in elite_orgs:
+            if org_id:
+                pids |= trial_enabled_program_ids(alias, org_id)
+    return pids
 
 
 def member_profile_for_lead(alias, lead):

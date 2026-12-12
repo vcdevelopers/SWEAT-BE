@@ -332,6 +332,7 @@ def _attach_renewal_remarks(results: list, page_qs, alias: str) -> None:
         profile_map[str(p.id)] = p
 
     latest_call_by_suffix: dict[str, dict] = {}
+    call_count_by_suffix: dict[str, int] = {}
     if suffix_to_profile_ids:
         phone_q = Q()
         for suffix in suffix_to_profile_ids:
@@ -339,20 +340,21 @@ def _attach_renewal_remarks(results: list, page_qs, alias: str) -> None:
         sessions = (
             CallSession.objects.using(alias)
             .filter(phone_q)
-            .filter(Q(disposition__isnull=False) & ~Q(disposition=''))
             .order_by('-disposition_submitted_at', '-created_at')
             .only('user_phone_number', 'disposition', 'disposition_notes', 'disposition_submitted_at', 'created_at')
         )
         for s in sessions:
             s_digits = ''.join(ch for ch in (s.user_phone_number or '') if ch.isdigit())
             s_suffix = s_digits[-10:] if len(s_digits) >= 7 else ''
-            if s_suffix and s_suffix in suffix_to_profile_ids and s_suffix not in latest_call_by_suffix:
-                ts = s.disposition_submitted_at or s.created_at
-                latest_call_by_suffix[s_suffix] = {
-                    'disposition': s.disposition,
-                    'notes': s.disposition_notes or '',
-                    'at': ts.isoformat() if ts else None,
-                }
+            if s_suffix and s_suffix in suffix_to_profile_ids:
+                call_count_by_suffix[s_suffix] = call_count_by_suffix.get(s_suffix, 0) + 1
+                if s.disposition and s_suffix not in latest_call_by_suffix:
+                    ts = s.disposition_submitted_at or s.created_at
+                    latest_call_by_suffix[s_suffix] = {
+                        'disposition': s.disposition,
+                        'notes': s.disposition_notes or '',
+                        'at': ts.isoformat() if ts else None,
+                    }
 
     for row in results:
         pid = str(row.get('id', ''))
@@ -376,6 +378,7 @@ def _attach_renewal_remarks(results: list, page_qs, alias: str) -> None:
         row['latest_call_disposition'] = call_info['disposition'] if call_info else None
         row['latest_call_notes'] = call_info['notes'] if call_info else None
         row['latest_call_at'] = call_info['at'] if call_info else None
+        row['call_count'] = call_count_by_suffix.get(suffix, 0)
 
 
 def serialize_member(profile: UserProfile, alias: str = 'default', compact: bool = False, request=None, requesting_user=None) -> dict:

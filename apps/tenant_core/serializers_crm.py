@@ -102,6 +102,9 @@ class LeadSerializer(serializers.ModelSerializer):
     last_call_disposition = serializers.SerializerMethodField()
     last_call_disposition_display = serializers.SerializerMethodField()
     last_call_at = serializers.SerializerMethodField()
+    call_count = serializers.SerializerMethodField()
+    next_followup_at = serializers.SerializerMethodField()
+    next_followup_task_id = serializers.SerializerMethodField()
 
     # Optional attribution input payload on lead intake
     attribution = serializers.DictField(required=False, write_only=True)
@@ -379,6 +382,26 @@ class LeadSerializer(serializers.ModelSerializer):
     def get_last_call_at(self, obj):
         val = self._latest_call(obj)[1]
         return val.isoformat() if val else None
+
+    def get_call_count(self, obj):
+        val = getattr(obj, '_call_count', None)
+        if val is None:
+            return obj.call_sessions.count()
+        return int(val)
+
+    def get_next_followup_at(self, obj):
+        val = getattr(obj, '_next_followup_at', None)
+        if val is None and not hasattr(obj, '_next_followup_at'):
+            t = obj.followup_tasks.filter(status='PENDING').order_by('due_at', 'id').first()
+            val = t.due_at if t else None
+        return val.isoformat() if val else None
+
+    def get_next_followup_task_id(self, obj):
+        val = getattr(obj, '_next_followup_task_id', None)
+        if val is None and not hasattr(obj, '_next_followup_task_id'):
+            t = obj.followup_tasks.filter(status='PENDING').order_by('due_at', 'id').first()
+            val = t.id if t else None
+        return str(val) if val else None
 
     def get_assigned_sales_name(self, obj):
         u = obj.assigned_sales_user

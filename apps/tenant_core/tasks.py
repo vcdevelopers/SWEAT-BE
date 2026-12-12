@@ -1007,3 +1007,22 @@ def reassign_inactive_owner_leads_task(tenant_id: str = None, owner_id: str = No
         except Exception as exc:
             logger.warning("Inactive-owner lead sweep failed for tenant %s: %s", tid, exc)
     return out
+
+
+@shared_task(
+    bind=True,
+    name='apps.tenant_core.tasks.gate_health_periodic_task',
+    max_retries=0,
+    ignore_result=True,
+)
+def gate_health_periodic_task(self, tenant_slug: str = 'sweat', **kwargs) -> dict:
+    """Every 2 min: PulseCube alert when a turnstile gate is offline > GATE_OFFLINE_ALERT_MIN."""
+    from io import StringIO
+    from django.core.management import call_command
+    try:
+        out = StringIO()
+        call_command('gate_health', tenant=tenant_slug, stdout=out)
+        return {'status': 'OK', 'summary': out.getvalue().strip()[:300]}
+    except Exception as exc:
+        logger.error('[GATE HEALTH] failed: %s', exc, exc_info=True)
+        return {'status': 'ERROR', 'error': str(exc)[:300]}

@@ -47,6 +47,7 @@ TIMEWATCH_API_KEY = os.getenv('TIMEWATCH_API_KEY', '')
 TIMEWATCH_REGISTRATION_ENABLED = os.getenv('TIMEWATCH_REGISTRATION_ENABLED', 'false').lower() in ('true', '1', 't', 'yes')
 # Device UserIDs we assign start above the legacy iDMS small-int range to avoid collisions.
 TIMEWATCH_USER_ID_BASE = int(os.getenv('TIMEWATCH_USER_ID_BASE', '100001'))
+GATE_OFFLINE_ALERT_MIN = int(os.getenv('GATE_OFFLINE_ALERT_MIN', '5'))
 
 # --- Partial-payment membership access ---------------------------------------------------
 # When ON (default), a membership activated against a not-fully-paid order is activated with a
@@ -721,6 +722,10 @@ CELERY_BEAT_SCHEDULE = {
     'tenant-expire-overdue-memberships': {
         'task': 'apps.tenant_core.tasks.expire_overdue_memberships_periodic_task',
         'schedule': float(os.getenv('CELERY_SCHEDULE_MEMBERSHIP_EXPIRY_SECONDS', '3600.0')),  # hourly
+    },
+    'tenant-gate-health': {
+        'task': 'apps.tenant_core.tasks.gate_health_periodic_task',
+        'schedule': float(os.getenv('CELERY_SCHEDULE_GATE_HEALTH_SECONDS', '120.0')),
     },
     'tenant-timewatch-sync-punches': {
         'task': 'apps.tenant_core.tasks.timewatch_sync_punches_periodic_task',

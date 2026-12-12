@@ -124,6 +124,18 @@ def member_profile_for_lead(alias, lead):
     return conv.user_profile if conv else None
 
 
+def trial_block_reasons(alias, *, user_profile=None, email=None, phone=None) -> dict:
+    """{program_id: reason} for programs this person cannot take a free trial in - the same
+    rules the trial booking endpoint enforces: TRIAL_ALREADY_USED (a trial in that program,
+    any branch) or ALREADY_MEMBER_OF_PROGRAM (holds a membership for it)."""
+    out = {}
+    for pid in member_program_ids(alias, user_profile):
+        out[pid] = 'ALREADY_MEMBER_OF_PROGRAM'
+    for pid in trialed_program_ids(alias, user_profile=user_profile, email=email, phone=phone):
+        out[pid] = 'TRIAL_ALREADY_USED'
+    return out
+
+
 _TRIAL_PROGRAMS_CACHE = {}
 _TRIAL_PROGRAMS_TTL = 60  # seconds - the answer is the same for every lead/member of the org
 

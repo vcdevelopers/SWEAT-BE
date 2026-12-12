@@ -1188,6 +1188,15 @@ class MobileMeView(APIView):
         _trialed_pids = trialed_program_ids(alias, user_profile=profile, email=user.email, phone=user.phone)
         _trial_programs = trial_enabled_program_ids(alias, user.organization_id)
         has_trial = not bool(_trial_programs - _trialed_pids)
+        # Per-program trial status so the app can show which programs still have a free trial.
+        from .services_bookings import trial_block_reasons
+        from .models_catalog import Program as _Program
+        _blocked = trial_block_reasons(alias, user_profile=profile, email=user.email, phone=user.phone)
+        trial_programs = [
+            {'program_id': str(pg.id), 'program_name': pg.name,
+             'trial_available': pg.id not in _blocked, 'reason': _blocked.get(pg.id)}
+            for pg in _Program.objects.using(alias).filter(id__in=_trial_programs).order_by('name')
+        ]
 
         if active_memberships_list:
             total_remaining_credits = round(sum(float(m.get('remaining_sessions', 0.0) or 0.0) for m in active_memberships_list), 2)
@@ -1273,6 +1282,7 @@ class MobileMeView(APIView):
             'guest_passes': guest_passes_summary,
             'active_packs_count': active_packs_count,
             'free_trial_redeemed': has_trial,
+            'trial_programs': trial_programs,
         })
 
     def patch(self, request):
@@ -1949,6 +1959,17 @@ class MobileScheduleView(APIView):
                 }
 
         # Check if caller requested trial slots only
+        # Per-program trial status of the caller (same rules as trials/book/).
+        _my_trial_blocks = {}
+        if user_profile is not None or user is not None:
+            try:
+                from .services_bookings import trial_block_reasons
+                _my_trial_blocks = trial_block_reasons(
+                    alias, user_profile=user_profile,
+                    email=getattr(user, 'email', None), phone=getattr(user, 'phone', None))
+            except Exception:
+                logger.warning('trial_block_reasons failed in schedule', exc_info=True)
+                _my_trial_blocks = {}
         is_trial_filter = (
             'trials/available-slots' in request.path
             or request.query_params.get('for_trial', '').lower() in ('true', '1', 'yes')
@@ -2313,6 +2334,8 @@ class MobileScheduleView(APIView):
                 'is_in_progress': is_in_progress,
                 'is_trial_available': is_trial_available,
                 'available_trial_seats': trial_available_seats,
+                'can_book_trial_for_me': bool(is_trial_available and not (template and template.program_id in _my_trial_blocks)),
+                'trial_block_reason': (_my_trial_blocks.get(template.program_id) if template and template.program_id else None),
                 'user_booking': user_booking,
                 'is_included_in_plan': is_included,
                 'ineligible_reason': ineligible_reason,

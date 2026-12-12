@@ -46,7 +46,9 @@ class Command(BaseCommand):
         candidates = list(
             TimeWatchRegistration.objects.using(alias)
             .filter(status='PUSHED')
-            .filter(Q(access_to__lt=cutoff) | Q(booking__status='CANCELLED'))
+            .filter(Q(access_to__lt=cutoff) | Q(booking__status='CANCELLED')
+                    | Q(trial_booking__status__in=['CANCELLED', 'RESCHEDULED', 'NO_SHOW'])
+                    | Q(trial_booking__confirmation_status__in=['CANCELLED', 'DECLINED']))
             .select_related('device', 'booking')
         )
         self.stdout.write(f'{len(candidates)} expired/cancelled registration(s) (dry_run={opts["dry_run"]})')
@@ -55,10 +57,12 @@ class Command(BaseCommand):
         for reg in candidates:
             # Shared device UserID: keep the device user if another active reg still needs it.
             still_active = (TimeWatchRegistration.objects.using(alias)
-                            .filter(user_profile_id=reg.user_profile_id, device_id=reg.device_id, status='PUSHED')
+                            .filter(tw_user_id=reg.tw_user_id, device_id=reg.device_id, status='PUSHED')
                             .filter(access_to__gte=cutoff)
                             .exclude(id=reg.id)
                             .exclude(booking__status='CANCELLED')
+                            .exclude(trial_booking__status__in=['CANCELLED', 'RESCHEDULED', 'NO_SHOW'])
+                            .exclude(trial_booking__confirmation_status__in=['CANCELLED', 'DECLINED'])
                             .exists())
             if still_active:
                 # Mark this row done but do NOT DeleteUser — the member has a later class on this device.

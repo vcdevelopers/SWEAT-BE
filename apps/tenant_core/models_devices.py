@@ -225,6 +225,7 @@ class TimeWatchRegistration(models.Model):
 
     user_profile = models.ForeignKey(
         'tenant_core.UserProfile', on_delete=models.CASCADE, related_name='timewatch_registrations',
+        null=True, blank=True, help_text='Empty for trial guests without an app account.',
     )
     booking = models.ForeignKey(
         'tenant_core.Booking', on_delete=models.CASCADE, null=True, blank=True,

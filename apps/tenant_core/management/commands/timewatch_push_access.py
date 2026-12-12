@@ -76,6 +76,29 @@ class Command(BaseCommand):
             self.stdout.write(
                 f"  {bk.booking_number} {bk.user_profile.member_number or bk.user_profile_id} "
                 f"@ {bk.occurrence.start_at:%Y-%m-%d %H:%M} -> {r}")
+        # Trial guests (CRM / website trials). Skipped when a single booking or member is targeted.
+        if not opts['booking'] and not opts['member']:
+            from apps.tenant_core.models_crm import TrialBooking
+            now = timezone.now()
+            tq = (TrialBooking.objects.using(alias).select_related('lead')
+                  .filter(status__in=reg_svc.TRIAL_ACTIVE_STATUSES,
+                          scheduled_start__gte=now,
+                          scheduled_start__lte=now + timedelta(minutes=opts['window_min']))
+                  .exclude(confirmation_status__in=reg_svc.TRIAL_DEAD_CONFIRMATION)
+                  .exclude(branch_id__isnull=True))
+            if opts['branch']:
+                tq = tq.filter(branch_id=b.id)
+            trials = list(tq[:500])
+            self.stdout.write(f'{len(trials)} trial(s) to process')
+            for tr in trials:
+                if reg_svc.trial_has_member_booking(alias, tr):
+                    self.stdout.write(f'  trial {tr.id} -> covered by its class booking')
+                    continue
+                r = reg_svc.push_trial_access(alias, tr, dry_run=opts['dry_run'])
+                for k in tot:
+                    tot[k] += r.get(k, 0)
+                who = (getattr(tr.lead, 'first_name', '') or '') if tr.lead_id else ''
+                self.stdout.write(f"  trial {who} @ {tr.scheduled_start:%Y-%m-%d %H:%M} -> {r}")
         self.stdout.write(self.style.SUCCESS(
             f'{"[dry-run] " if opts["dry_run"] else ""}done: {tot}'))
 

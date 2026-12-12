@@ -19,7 +19,7 @@ from django.db.models import Max
 from django.utils import timezone
 
 from . import services_timewatch
-from .services_access_control import generate_booking_qr_token
+from .services_access_control import generate_booking_qr_token, generate_trial_qr_token
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +105,108 @@ def push_booking_access(alias, booking, dry_run=False):
         )
         reg.user_profile = member
         reg.branch_id = booking.branch_id
+        reg.tw_user_id = tw_user_id
+        reg.card = card
+        reg.access_from = access_from
+        reg.access_to = access_to
+
+        if not enabled:
+            reg.status = 'PENDING'
+            reg.last_error = 'TIMEWATCH_REGISTRATION_ENABLED is off'
+            reg.save(using=alias)
+            result['skipped_disabled'] += 1
+            continue
+
+        try:
+            services_timewatch.add_user(
+                user_id=tw_user_id, name=name, device_id=dev.device_serial,
+                access_from=_fmt(access_from), access_to=_fmt(access_to), card=card,
+            )
+            reg.status = 'PUSHED'
+            reg.pushed_at = timezone.now()
+            reg.last_error = ''
+            result['pushed'] += 1
+        except services_timewatch.TimeWatchError as exc:
+            reg.status = 'FAILED'
+            reg.last_error = str(exc)[:500]
+            result['failed'] += 1
+        reg.save(using=alias)
+
+    return result
+
+
+# Trial guests (CRM / website trials, usually no app account) get gate access with the trial QR
+# the guest is sent. App trials also create a TRIAL Booking, which push_booking_access covers.
+TRIAL_ACTIVE_STATUSES = ['BOOKED', 'CONFIRMED', 'ATTENDED', 'CONVERTED']
+TRIAL_DEAD_CONFIRMATION = ['CANCELLED', 'DECLINED']
+
+
+def trial_has_member_booking(alias, trial):
+    """True when the same person already has a live class Booking for this trial's class."""
+    if not trial.user_profile_id or not trial.class_occurrence_id:
+        return False
+    from .models_bookings import Booking
+    return Booking.objects.using(alias).filter(
+        user_profile_id=trial.user_profile_id, occurrence_id=trial.class_occurrence_id,
+        status__in=['CONFIRMED', 'RESERVED']).exists()
+
+
+def assign_trial_tw_user_id(alias, trial):
+    """Device UserID for a trial: one per trial (a guest with two trials keeps both QRs working);
+    re-pushing the same trial reuses its id."""
+    from .models_devices import TimeWatchRegistration
+    existing = (TimeWatchRegistration.objects.using(alias)
+                .filter(trial_booking=trial).exclude(tw_user_id='')
+                .values_list('tw_user_id', flat=True).first())
+    if existing:
+        return str(existing)
+    base = int(getattr(settings, 'TIMEWATCH_USER_ID_BASE', 100001))
+    agg = TimeWatchRegistration.objects.using(alias).aggregate(m=Max('tw_user_id'))
+    top = int(agg['m']) if agg['m'] and str(agg['m']).isdigit() else 0
+    return str(max(base, top + 1))
+
+
+def _trial_window(alias, trial):
+    start, end = trial.scheduled_start, trial.scheduled_end
+    if trial.class_occurrence_id:
+        from .models_bookings import ClassOccurrence
+        occ = ClassOccurrence.objects.using(alias).filter(id=trial.class_occurrence_id).first()
+        if occ:
+            start, end = occ.start_at, occ.end_at
+    return start - timedelta(minutes=PRE_MIN), (end or start + timedelta(hours=1)) + timedelta(minutes=POST_MIN)
+
+
+def push_trial_access(alias, trial, dry_run=False):
+    """Register a trial guest's QR on the trial branch's IN+OUT devices. Same rules as bookings."""
+    from .models_devices import TimeWatchRegistration
+
+    enabled = bool(getattr(settings, 'TIMEWATCH_REGISTRATION_ENABLED', False))
+    devices = _branch_devices(alias, trial.branch_id)
+    result = {'trial': str(trial.id), 'devices': len(devices), 'pushed': 0, 'failed': 0, 'skipped_disabled': 0}
+    if not devices:
+        result['note'] = 'no active devices with serials at branch'
+        return result
+
+    tw_user_id = assign_trial_tw_user_id(alias, trial)
+    card = generate_trial_qr_token(str(trial.id), settings.SECRET_KEY)
+    lead = trial.lead
+    name = (f"{getattr(lead, 'first_name', '') or ''} {getattr(lead, 'last_name', '') or ''}".strip()
+            or 'Trial guest')[:60]
+    access_from, access_to = _trial_window(alias, trial)
+
+    for dev in devices:
+        if dry_run:
+            logger.info('[dry-run] AddUser trial uid=%s card=%s… dev=%s window=%s..%s',
+                        tw_user_id, card[:6], dev.device_serial, _fmt(access_from), _fmt(access_to))
+            result['pushed'] += 1
+            continue
+
+        reg, _ = TimeWatchRegistration.objects.using(alias).get_or_create(
+            trial_booking=trial, device=dev,
+            defaults=dict(user_profile_id=trial.user_profile_id, branch_id=trial.branch_id),
+        )
+        reg.user_profile_id = trial.user_profile_id
+        reg.branch_id = trial.branch_id
         reg.tw_user_id = tw_user_id
         reg.card = card
         reg.access_from = access_from

@@ -3993,6 +3993,17 @@ class MobileMyCreditsView(APIView):
                     _passport['remaining'] = _int_if_whole(min(float(_passport['remaining']), remaining))
             is_credit_m = any(getattr(e, 'entitlement_type', '') == 'CREDIT_WALLET' for e in entitlements)
             days_left = max(0, (m.end_date - today).days) if m.end_date else 0
+            # Elite / credit packs book at ANY branch with their credits (no passport check in
+            # booking), so all remaining credits are usable cross-branch.
+            _passport['all_branches'] = bool(is_credit_m)
+            if is_credit_m:
+                _passport.update({
+                    'enabled': True,
+                    'is_unlimited': is_unlimited,
+                    'allocated': 'Unlimited' if is_unlimited else _int_if_whole(allocated),
+                    'used': _int_if_whole(consumed),
+                    'remaining': 'Unlimited' if is_unlimited else _int_if_whole(remaining),
+                })
 
             # Distinguish active vs upcoming future renewals vs expired/cancelled memberships
             effective_status = m.status
@@ -4109,6 +4120,7 @@ class MobileMyCreditsView(APIView):
                 'allocated': 'Unlimited' if passport_unlimited else _int_if_whole(passport_total[0]),
                 'used': _int_if_whole(passport_total[1]),
                 'remaining': 'Unlimited' if passport_unlimited else _int_if_whole(passport_total[2]),
+                'all_branches': any(p['passport'].get('all_branches') for p in packs if p['status'] == 'ACTIVE'),
             },
             'packs': packs,
             'rewards_wallet': rewards_wallet,

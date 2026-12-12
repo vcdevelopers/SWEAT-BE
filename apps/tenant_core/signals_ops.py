@@ -14,10 +14,8 @@ def staff_deactivated_move_leads(sender, instance, created=False, **kwargs):
         if not inactive:
             return
         alias = instance._state.db or 'default'
-        from .models_crm import Lead
-        from .services_ops_automation import CLOSED_LEAD_STATUSES, tenant_id_from_alias
-        if not Lead.objects.using(alias).filter(assigned_sales_user_id=instance.id).exclude(
-                current_status__in=CLOSED_LEAD_STATUSES).exists():
+        from .services_ops_automation import open_recent_leads, tenant_id_from_alias
+        if not open_recent_leads(alias).filter(assigned_sales_user_id=instance.id).exists():
             return
         tenant_id = tenant_id_from_alias(alias)
         if not tenant_id:

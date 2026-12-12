@@ -35,6 +35,16 @@ NAME_FIELDS = ('full_name', 'name', 'your_name')
 EMAIL_FIELDS = ('email', 'email_address', 'work_email')
 
 CLOSED_LEAD_STATUSES = ['CONVERTED', 'DEAL_DONE', 'SUBSCRIBED', 'LOST', 'NOT_INTERESTED', 'ARCHIVED', 'DEAL_FAILED']
+# Only leads that enquired recently are moved; older open leads of past staff are legacy data.
+RECENT_LEAD_DAYS = 30
+
+
+def open_recent_leads(alias):
+    from django.db.models.functions import Coalesce
+    from .models_crm import Lead
+    since = timezone.now() - timezone.timedelta(days=RECENT_LEAD_DAYS)
+    return (Lead.objects.using(alias).exclude(current_status__in=CLOSED_LEAD_STATUSES)
+            .annotate(_seen=Coalesce('last_inquiry_at', 'created_at')).filter(_seen__gte=since))
 
 
 def tenant_id_from_alias(alias):
@@ -211,8 +221,8 @@ def reassign_leads_of_owner(organization, owner, alias, to_user=None, actor_user
     from .services_lead_assignment import LeadAutoAssignmentService, LeadAssignmentExecutionService
     from .services_pulsecube import PulseCubeService
 
-    leads = list(Lead.objects.using(alias).filter(organization=organization, assigned_sales_user=owner)
-                 .exclude(current_status__in=CLOSED_LEAD_STATUSES).select_related('branch'))
+    leads = list(open_recent_leads(alias).filter(organization=organization, assigned_sales_user=owner)
+                 .select_related('branch'))
     to_counts, not_moved = Counter(), 0
     reason = 'Lead moved: previous owner is no longer active'
     for lead in leads:
@@ -265,9 +275,8 @@ def sweep_inactive_owner_leads(alias, only_owner_id=None):
     """Find open leads owned by inactive/deactivated staff and move them. Returns summary list."""
     from .models_crm import Lead
     from .models import TenantUser
-    qs = (Lead.objects.using(alias).filter(assigned_sales_user__isnull=False)
-          .filter(Q(assigned_sales_user__email__contains='.deact') | ~Q(assigned_sales_user__status='ACTIVE'))
-          .exclude(current_status__in=CLOSED_LEAD_STATUSES))
+    qs = (open_recent_leads(alias).filter(assigned_sales_user__isnull=False)
+          .filter(Q(assigned_sales_user__email__contains='.deact') | ~Q(assigned_sales_user__status='ACTIVE')))
     if only_owner_id:
         qs = qs.filter(assigned_sales_user_id=only_owner_id)
     pairs = qs.values_list('organization_id', 'assigned_sales_user_id').distinct()

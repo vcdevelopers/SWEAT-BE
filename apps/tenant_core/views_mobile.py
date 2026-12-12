@@ -3984,6 +3984,13 @@ class MobileMyCreditsView(APIView):
             consumed = round(sum(float(e.consumed_units or 0.0) for e in entitlements), 2)
             remaining = round(max(0.0, allocated - consumed), 2)
             is_unlimited = any(e.is_unlimited for e in entitlements)
+            # Passport is a cap INSIDE the pack's sessions (a cross-branch booking uses 1 passport
+            # + 1 pack session), so the member can never use more passport than the pack has left.
+            if _passport['enabled'] and not is_unlimited:
+                if _passport['is_unlimited']:
+                    _passport['remaining'] = _int_if_whole(remaining)
+                else:
+                    _passport['remaining'] = _int_if_whole(min(float(_passport['remaining']), remaining))
             is_credit_m = any(getattr(e, 'entitlement_type', '') == 'CREDIT_WALLET' for e in entitlements)
             days_left = max(0, (m.end_date - today).days) if m.end_date else 0
 
@@ -4039,10 +4046,11 @@ class MobileMyCreditsView(APIView):
                 'passport': _passport,
             })
             if effective_status == 'ACTIVE' and _passport['enabled']:
-                if _passport['is_unlimited']:
+                if _passport['remaining'] == 'Unlimited':
                     passport_unlimited = True
                 else:
-                    passport_total[0] += float(_passport['allocated'])
+                    if _passport['allocated'] != 'Unlimited':
+                        passport_total[0] += float(_passport['allocated'])
                     passport_total[1] += float(_passport['used'])
                     passport_total[2] += float(_passport['remaining'])
 
@@ -4096,7 +4104,7 @@ class MobileMyCreditsView(APIView):
                 'remaining': max(0, gp_limit - gp_used),
             },
             'passport': {
-                'enabled': passport_unlimited or passport_total[0] > 0,
+                'enabled': passport_unlimited or passport_total[0] > 0 or passport_total[2] > 0,
                 'is_unlimited': passport_unlimited,
                 'allocated': 'Unlimited' if passport_unlimited else _int_if_whole(passport_total[0]),
                 'used': _int_if_whole(passport_total[1]),

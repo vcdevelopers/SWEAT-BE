@@ -95,6 +95,27 @@ def _primary_entitlements(entitlements):
     return [v for k, v in by_type.items() if k not in PASSPORT and k not in CREDIT]
 
 
+def _int_if_whole(v):
+    v = round(float(v or 0), 2)
+    return int(v) if v == int(v) else v
+
+
+def _passport_summary(entitlements):
+    """Passport (cross-branch) allowance of one membership: allocated / used / remaining.
+    Migration duplicates are collapsed to one row (the most-consumed), like _primary_entitlements."""
+    rows = [e for e in entitlements
+            if getattr(e, 'entitlement_type', None) in ('CROSS_BRANCH', 'CROSS_BRANCH_SESSION')
+            and getattr(e, 'status', 'ACTIVE') != 'INACTIVE']
+    if not rows:
+        return {'enabled': False, 'is_unlimited': False, 'allocated': 0, 'used': 0, 'remaining': 0}
+    e = max(rows, key=lambda r: float(r.consumed_units or 0))
+    if e.is_unlimited:
+        return {'enabled': True, 'is_unlimited': True, 'allocated': 'Unlimited', 'used': _int_if_whole(e.consumed_units), 'remaining': 'Unlimited'}
+    alloc = float(e.allocated_units or 0)
+    used = float(e.consumed_units or 0)
+    return {'enabled': True, 'is_unlimited': False, 'allocated': _int_if_whole(alloc), 'used': _int_if_whole(used), 'remaining': _int_if_whole(max(0.0, alloc - used))}
+
+
 def _resolve_package_price_totals(price_obj):
     """Return (base_ex_tax, tax_pct, tax_amount, total_price, prices_include_tax) as Decimals."""
     from decimal import Decimal
@@ -3952,9 +3973,13 @@ class MobileMyCreditsView(APIView):
         frozen_remaining_credits = 0.0
         gp_limit = 0
         gp_used = 0
+        passport_total = [0.0, 0.0, 0.0]  # allocated, used, remaining over ACTIVE packs
+        passport_unlimited = False
 
         for m in memberships:
-            entitlements = _primary_entitlements(m.entitlements.all())
+            _all_ents = list(m.entitlements.all())
+            entitlements = _primary_entitlements(_all_ents)
+            _passport = _passport_summary(_all_ents)
             allocated = round(sum(float(e.allocated_units or 0.0) for e in entitlements), 2)
             consumed = round(sum(float(e.consumed_units or 0.0) for e in entitlements), 2)
             remaining = round(max(0.0, allocated - consumed), 2)
@@ -4011,7 +4036,15 @@ class MobileMyCreditsView(APIView):
                 'can_renew': effective_status in ('ACTIVE', 'EXPIRED'),
                 'perks': _m_perks,
                 'guest_passes': _m_guest,
+                'passport': _passport,
             })
+            if effective_status == 'ACTIVE' and _passport['enabled']:
+                if _passport['is_unlimited']:
+                    passport_unlimited = True
+                else:
+                    passport_total[0] += float(_passport['allocated'])
+                    passport_total[1] += float(_passport['used'])
+                    passport_total[2] += float(_passport['remaining'])
 
         total_remaining_credits = int(total_remaining_credits) if total_remaining_credits == int(total_remaining_credits) else total_remaining_credits
         active_remaining_credits = int(active_remaining_credits) if active_remaining_credits == int(active_remaining_credits) else active_remaining_credits
@@ -4061,6 +4094,13 @@ class MobileMyCreditsView(APIView):
                 'limit': gp_limit,
                 'used': gp_used,
                 'remaining': max(0, gp_limit - gp_used),
+            },
+            'passport': {
+                'enabled': passport_unlimited or passport_total[0] > 0,
+                'is_unlimited': passport_unlimited,
+                'allocated': 'Unlimited' if passport_unlimited else _int_if_whole(passport_total[0]),
+                'used': _int_if_whole(passport_total[1]),
+                'remaining': 'Unlimited' if passport_unlimited else _int_if_whole(passport_total[2]),
             },
             'packs': packs,
             'rewards_wallet': rewards_wallet,

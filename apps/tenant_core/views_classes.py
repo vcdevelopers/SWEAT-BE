@@ -1725,6 +1725,16 @@ class ClassOccurrenceViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post', 'patch'], url_path='update-video')
     def update_video(self, request, pk=None):
+        try:
+            return self._update_video(request, pk)
+        except Exception:
+            logger.exception('update-video failed for occurrence %s', pk)
+            return Response(
+                {'error': 'Could not save the video for this class. Please check the video link and try again. '
+                          'If it keeps failing, contact support.'},
+                status=status.HTTP_400_BAD_REQUEST)
+
+    def _update_video(self, request, pk=None):
         """
         Updates or sets the workout video URL attached to this class occurrence.
         If the YouTube video is already present in Content Studio (WorkoutContentItem),
@@ -1986,16 +1996,19 @@ class ClassOccurrenceViewSet(viewsets.ModelViewSet):
         # 5. Connect / bridge ClassContentAssignment so trainer screen & app immediately render it
         if workout_item:
             auto_org = org or workout_item.organization
-            content_item, _ = ClassContentItem.objects.using(alias).get_or_create(
-                organization=auto_org,
-                external_url=workout_item.video_url,
-                defaults={
-                    'title': workout_item.movement_name,
-                    'description': workout_item.description,
-                    'content_type': 'VIDEO',
-                    'status': 'ACTIVE',
-                }
-            )
+            # Duplicate rows for the same link exist from older imports; reuse the oldest instead of crashing.
+            content_item = ClassContentItem.objects.using(alias).filter(
+                organization=auto_org, external_url=workout_item.video_url,
+            ).order_by('created_at').first()
+            if content_item is None:
+                content_item = ClassContentItem.objects.using(alias).create(
+                    organization=auto_org,
+                    external_url=workout_item.video_url,
+                    title=workout_item.movement_name,
+                    description=workout_item.description,
+                    content_type='VIDEO',
+                    status='ACTIVE',
+                )
             ClassContentAssignment.objects.using(alias).update_or_create(
                 occurrence=occurrence,
                 defaults={

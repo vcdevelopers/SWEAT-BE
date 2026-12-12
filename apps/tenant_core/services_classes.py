@@ -443,6 +443,39 @@ class ClassSchedulingService:
         )
         return occ
 
+    @staticmethod
+    def _trainer_display_name(trainer) -> str:
+        try:
+            up = trainer.employee_profile.user_profile
+            name = f"{up.first_name_snapshot or ''} {up.last_name_snapshot or ''}".strip()
+            if not name and getattr(up, 'user', None):
+                u = up.user
+                name = (f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()
+                        or getattr(u, 'email', '') or '')
+            if name:
+                return name
+        except Exception:
+            pass
+        return trainer.trainer_code or 'This trainer'
+
+    @classmethod
+    def _trainer_clash_message(cls, trainer, other_occ, new_occ=None) -> str:
+        from zoneinfo import ZoneInfo
+        ist = ZoneInfo('Asia/Kolkata')
+        name = cls._trainer_display_name(trainer)
+        cls_name = other_occ.class_template.name if other_occ.class_template_id else 'another class'
+        branch = other_occ.branch.name if other_occ.branch_id else ''
+        start = other_occ.start_at.astimezone(ist)
+        end = other_occ.end_at.astimezone(ist)
+        when = f"{start.strftime('%a %d %b')}, {start.strftime('%I:%M %p').lstrip('0')}-{end.strftime('%I:%M %p').lstrip('0')}"
+        where = f" at {branch}" if branch else ''
+        travel = ''
+        if new_occ is not None and other_occ.branch_id != new_occ.branch_id and not (
+                other_occ.start_at < new_occ.end_at and other_occ.end_at > new_occ.start_at):
+            travel = ' (not enough travel time between branches)'
+        return (f"{name} is already teaching {cls_name}{where} on {when}{travel}. "
+                f"Change the trainer on that class first, then assign {name} here.")
+
     @classmethod
     def assign_trainer_to_occurrence(
         cls,
@@ -583,10 +616,12 @@ class ClassSchedulingService:
                 Q(trainer_profile=trainer) &
                 Q(status__in=['ASSIGNED', 'CONFIRMED']) &
                 time_filter
-            ).exclude(occurrence=occ).exclude(occurrence__status__in=['CANCELLED', 'DEACTIVATED']).exists()
+            ).exclude(occurrence=occ).exclude(
+                occurrence__status__in=['CANCELLED', 'DEACTIVATED']
+            ).select_related('occurrence__class_template', 'occurrence__branch').order_by('occurrence__start_at').first()
 
             if conflict:
-                raise ValidationError("Trainer has an overlapping class assignment.")
+                raise ValidationError(cls._trainer_clash_message(trainer, conflict.occurrence, occ))
 
             # Resolve tenant_actor for assigned_by_user ForeignKey
             tenant_actor = None

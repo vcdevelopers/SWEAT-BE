@@ -268,6 +268,88 @@ class ReferralRewardService:
             return ledger, redemption
 
     @classmethod
+    def requested_coins_on_order(cls, order) -> Decimal:
+        """Coins the member chose to use on an app order (stored in the order notes at checkout)."""
+        import json
+        try:
+            meta = json.loads(order.notes or '{}')
+        except (ValueError, TypeError):
+            return Decimal('0.00')
+        if not isinstance(meta, dict):
+            return Decimal('0.00')
+        try:
+            return max(Decimal('0.00'), Decimal(str(meta.get('points_redeemed') or '0')))
+        except Exception:
+            return Decimal('0.00')
+
+    @classmethod
+    def settle_order_redemption(cls, order, db_alias: Optional[str] = None) -> Optional[RewardLedger]:
+        """Deduct the coins a member chose at checkout, only once the order is PAID.
+        Idempotent per order. Never deducts more than the member holds at that moment."""
+        alias = db_alias or get_current_tenant_db_alias() or 'default'
+        if order.status != 'PAID' or not order.user_profile_id:
+            return None
+        requested = cls.requested_coins_on_order(order)
+        if requested <= Decimal('0.00'):
+            return None
+        if OrderRewardRedemption.objects.using(alias).filter(order=order).exists():
+            return None
+        account = RewardAccount.objects.using(alias).filter(user_profile_id=order.user_profile_id).first()
+        available = account.points_balance if account else Decimal('0.00')
+        qty = min(requested, available)
+        if qty < requested:
+            logger.warning("Order %s: member chose %s coins but holds %s at payment; deducting %s.",
+                           order.order_number, requested, available, qty)
+        if qty <= Decimal('0.00'):
+            return None
+        ledger, _ = cls.redeem_rewards(
+            user_profile=order.user_profile,
+            reward_type='POINTS',
+            quantity=qty,
+            monetary_value=(order.reward_amount or qty),
+            order=order,
+            reason_code='ORDER_REDEMPTION',
+            reason=f"Redeemed {qty} coins on Order #{order.order_number}",
+            db_alias=alias,
+        )
+        return ledger
+
+    @classmethod
+    def reverse_order_coins(cls, order, reason: str, db_alias: Optional[str] = None) -> Optional[RewardLedger]:
+        """Take back the coins earned on an order that was cancelled or refunded. Idempotent per order.
+        Never takes the balance below zero (coins already spent stay spent)."""
+        alias = db_alias or get_current_tenant_db_alias() or 'default'
+        from django.db.models import Sum
+        with transaction.atomic(using=alias):
+            if RewardLedger.objects.using(alias).filter(order=order, reason_code='ORDER_CANCELLED_REVERSAL').exists():
+                return None
+            earned = (RewardLedger.objects.using(alias)
+                      .filter(order=order, transaction_type='EARN', reason_code='PURCHASE_EARN')
+                      .select_related('reward_account').first())
+            if not earned:
+                return None
+            account = RewardAccount.objects.using(alias).select_for_update().get(id=earned.reward_account_id)
+            total = (RewardLedger.objects.using(alias)
+                     .filter(order=order, transaction_type='EARN', reason_code='PURCHASE_EARN')
+                     .aggregate(s=Sum('quantity'))['s'] or Decimal('0.00'))
+            qty = min(total, max(Decimal('0.00'), account.points_balance))
+            if qty <= Decimal('0.00'):
+                return None
+            account.points_balance -= qty
+            account.save(using=alias, update_fields=['points_balance', 'updated_at'])
+            return RewardLedger.objects.using(alias).create(
+                reward_account=account,
+                user_profile=account.user_profile,
+                transaction_type='REVERSAL',
+                reward_type='POINTS',
+                quantity=-qty,
+                order=order,
+                reason_code='ORDER_CANCELLED_REVERSAL',
+                reason=f"Coins taken back: {reason} (Order #{order.order_number})",
+                balance_after=account.points_balance,
+            )
+
+    @classmethod
     def get_reward_config(cls, organization=None, db_alias: Optional[str] = None) -> dict:
         """
         Retrieves the reward points policy from OrganizationSettings.membership_config['reward_points'].

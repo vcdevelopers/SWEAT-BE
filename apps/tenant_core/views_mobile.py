@@ -4728,18 +4728,8 @@ class MobileCheckoutOrderView(APIView):
                     total_amount=activation_total,
                 )
 
-            # If coins were redeemed, execute ledger debit
-            if points_redeemed > Decimal('0.00'):
-                ReferralRewardService.redeem_rewards(
-                    user_profile=profile,
-                    reward_type='POINTS',
-                    quantity=points_redeemed,
-                    monetary_value=reward_discount,
-                    order=order,
-                    reason_code='ORDER_REDEMPTION',
-                    reason=f"Redeemed {points_redeemed} coins on Order #{order.order_number}",
-                    db_alias=alias,
-                )
+            # Coins chosen here are only deducted once the order is PAID (signals_ops.order_paid_award_coins),
+            # so a failed or abandoned payment never costs the member coins.
 
         # Generate Razorpay order (or sandbox simulation if unconfigured)
         from .services_razorpay import RazorpayService
@@ -7085,20 +7075,7 @@ class MobileMembershipRenewView(APIView):
                     total_amount=package_subtotal,
                 )
 
-            # If coins were redeemed and this is a freshly created order, debit reward ledger
-            if points_redeemed > Decimal('0.00') and not existing_order:
-                ReferralRewardService.redeem_rewards(
-                    user_profile=profile,
-                    reward_type='POINTS',
-                    quantity=points_redeemed,
-                    monetary_value=reward_discount,
-                    order=order,
-                    reason_code='ORDER_REDEMPTION',
-                    reason=f"Redeemed {points_redeemed} coins on Renewal Order #{order.order_number}",
-                    db_alias=alias,
-                )
-                order.notes = json.dumps(metadata_dict)
-                order.save(using=alias)
+            # Coins chosen here are only deducted once the order is PAID (signals_ops.order_paid_award_coins).
 
         # Create Razorpay order
         amount_paise = RazorpayService.convert_inr_to_paise(total_price)

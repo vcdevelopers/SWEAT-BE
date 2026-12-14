@@ -264,13 +264,17 @@ def _lookup_lead_by_phone(alias: str, phone_val: Optional[str]):
     raw_digits = ''.join(c for c in clean_val if c.isdigit())
     last_10 = raw_digits[-10:] if len(raw_digits) >= 10 else raw_digits
 
-    q = Q(phone_normalized=norm) if norm else Q(pk=None)
-    if last_10:
-        q |= Q(phone_normalized__endswith=last_10)
+    from apps.tenant_core.services_crm import leads_matching_contact
+    # digits-only match on the last 10 digits, so '+91 98...', '098...' and '98...' all find the same lead
+    matched = leads_matching_contact(Lead.objects.using(alias), clean_val)
+    if not matched.exists():
+        q = Q(phone_normalized=norm) if norm else Q(pk=None)
+        if last_10:
+            q |= Q(phone_normalized__endswith=last_10)
+        matched = Lead.objects.using(alias).filter(q)
 
     return (
-        Lead.objects.using(alias)
-        .filter(q)
+        matched
         .select_related('branch', 'branch__location', 'organization')
         .order_by('-created_at')
         .first()
@@ -520,7 +524,7 @@ class VoiceAgentClassesView(View):
                     pass
             if not lead and phone_number:
                 norm_phone = VoiceCallingService.normalize_phone(phone_number)
-                lead = Lead.objects.using(alias).filter(phone_normalized=norm_phone).first()
+                lead = _lookup_lead_by_phone(alias, phone_number)
 
             # 2. Resolve Branch
             resolved_branch = None
@@ -2213,7 +2217,7 @@ class VoiceAgentTransferCallView(View):
                     pass
             if not lead and phone_param:
                 norm_phone = VoiceCallingService.normalize_phone(phone_param)
-                lead = Lead.objects.using(alias).filter(phone_normalized=norm_phone).first()
+                lead = _lookup_lead_by_phone(alias, phone_param)
 
             # 2. Resolve Branch
             resolved_branch = None

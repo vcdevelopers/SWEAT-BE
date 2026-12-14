@@ -34,6 +34,11 @@ from apps.tenant_core.audit import emit_audit_event
 
 logger = logging.getLogger(__name__)
 
+# Trial bookings made by staff are never auto-cancelled for a missing confirmation.
+TRIAL_STAFF_BOOKING_SOURCES = {'FRONT_DESK', 'SALES', 'ADMIN'}
+# A self-booked trial is auto-cancelled only if the person had at least this long to confirm.
+TRIAL_MIN_CONFIRM_WINDOW_MINUTES = 120
+
 DEFAULT_BOOKING_POLICY: Dict[str, Any] = {
     # 1. Auto-cancellation for unpaid bookings
     'auto_cancel_unpaid_enabled': True,
@@ -338,6 +343,15 @@ class BookingPolicyService:
                 minutes = int(policy.get('auto_cancel_unconfirmed_minutes', 60))
                 creation_deadline = created_time + timedelta(minutes=minutes)
                 session_deadline = (start_time - timedelta(minutes=minutes)) if start_time else None
+
+                if booking._meta.model_name == 'trialbooking':
+                    # Trials booked by staff (front desk, sales, admin) were agreed with the person directly:
+                    # never auto-cancel them for a missing WhatsApp confirmation.
+                    if (getattr(booking, 'booking_source', '') or '').upper() in TRIAL_STAFF_BOOKING_SOURCES:
+                        return False, None, None
+                    # Self-booked trials: only auto-cancel when the person had a fair chance to confirm.
+                    if session_deadline and session_deadline - created_time < timedelta(minutes=TRIAL_MIN_CONFIRM_WINDOW_MINUTES):
+                        return False, None, None
 
                 # For provisional cart reservations (RESERVED): expiration is enforced from creation time
                 if booking.status == 'RESERVED':

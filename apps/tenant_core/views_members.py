@@ -1228,6 +1228,8 @@ def build_member_360_aggregate(profile: UserProfile, alias: str = 'default', req
         base_consumed = 0
         passport_alloc = 0
         passport_consumed = 0
+        credit_alloc = None
+        credit_consumed = 0.0
 
         seen_m_cats = set()
         for ent in sorted(ents, key=lambda x: (x.consumed_units or 0), reverse=True):
@@ -1252,7 +1254,10 @@ def build_member_360_aggregate(profile: UserProfile, alias: str = 'default', req
             elif cat == 'BASE_SESSION':
                 base_alloc = alloc
                 base_consumed = cons
-            # CREDIT_WALLET: intentionally skipped here (tracked via credits_remaining)
+            elif cat == 'CREDIT_WALLET':
+                # Shown on the plan card as credits (not sessions)
+                credit_alloc = float(ent.allocated_units or 0)
+                credit_consumed = float(ent.consumed_units or 0)
 
         if not ents and m.package_version:
             base_alloc = int(getattr(m.package_version, 'session_count', 0) or 0)
@@ -1309,6 +1314,10 @@ def build_member_360_aggregate(profile: UserProfile, alias: str = 'default', req
             'campaign_name': contract_data.get('campaign_name') if contract_data else '',
             'home_sessions_remaining': sessions_left,
             'cross_branch_sessions_remaining': passport_left,
+            'is_credit_based': credit_alloc is not None,
+            'credits_total': credit_alloc,
+            'credits_used': credit_consumed if credit_alloc is not None else None,
+            'credits_left': max(0.0, credit_alloc - credit_consumed) if credit_alloc is not None else None,
             'sessions_used': base_consumed,
             'sessions_total': base_alloc,
             'sessions_left': sessions_left,

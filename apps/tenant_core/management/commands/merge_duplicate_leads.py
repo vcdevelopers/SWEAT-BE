@@ -12,6 +12,11 @@ Usage:
     python manage.py merge_duplicate_leads --tenant=sweat --scope=open --dry-run
     python manage.py merge_duplicate_leads --tenant=sweat --scope=open
     python manage.py merge_duplicate_leads --tenant=sweat --scope=all
+    python manage.py merge_duplicate_leads --tenant=sweat --scope=converted
+
+scope=converted: one record per member. A member's converted leads (same member account) become one
+converted lead, and the person's closed (lost / not interested) leads are folded into it too. Open
+leads are never touched there; a converted lead with an unlinked or ambiguous match is left alone.
 """
 import json
 import os
@@ -60,8 +65,9 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument('--tenant', default='sweat')
-        parser.add_argument('--scope', choices=['open', 'all'], default='open',
-                            help='open = only phones with 2+ open leads; all = every duplicate group')
+        parser.add_argument('--scope', choices=['open', 'all', 'converted'], default='open',
+                            help='open = only phones with 2+ open leads; all = every duplicate group; '
+                                 'converted = one converted lead per member, closed leads folded in')
         parser.add_argument('--limit', type=int, default=0, help='Process at most N phone groups')
         parser.add_argument('--dry-run', action='store_true')
         parser.add_argument('--backup-dir', default='/var/www/SWEAT-BE/backups')
@@ -83,8 +89,12 @@ class Command(BaseCommand):
         k = "right(regexp_replace(coalesce(phone_normalized,''),'[^0-9]','','g'),10)"
         conv = "(current_status in ('CONVERTED','DEAL_DONE','SUBSCRIBED') or converted_user_profile_id is not null)"
         opn = f"current_status not in {OPEN_EXCLUDED!r}"
-        having = (f"count(*) filter (where {opn} and not {conv}) > 1" if scope == 'open'
-                  else f"count(*) filter (where not {conv}) > 1")
+        if scope == 'converted':
+            having = f"count(*) filter (where {conv}) >= 1 and count(*) filter (where {conv} or not ({opn})) > 1"
+        elif scope == 'open':
+            having = f"count(*) filter (where {opn} and not {conv}) > 1"
+        else:
+            having = f"count(*) filter (where not {conv}) > 1"
         sql = f"""
             select {k} as k, organization_id, array_agg(id::text)
             from {t}
@@ -106,6 +116,9 @@ class Command(BaseCommand):
 
         plan = []  # (keeper, [dups])
         skipped_name = 0
+        if opts['scope'] == 'converted':
+            plan, skipped_name = self._plan_converted(alias, groups)
+            groups = []
         for key, _org, ids in groups:
             leads = list(Lead.objects.using(alias).filter(id__in=ids))
             mergeable = [l for l in leads if not _is_converted(l)]
@@ -153,6 +166,40 @@ class Command(BaseCommand):
         self.stdout.write('rows moved: ' + json.dumps(dict(moved_total)))
         self.stdout.write(self.style.SUCCESS(f"merged {n_dups} duplicate leads into {len(plan)} leads. Backup: {path}"))
 
+    def _plan_converted(self, alias, groups):
+        from apps.tenant_core.models_crm import Lead
+        plan, ambiguous = [], 0
+        rank = lambda l: (l.current_status in CONVERTED, _activity_at(l), not _is_placeholder(l))
+        for key, _org, ids in groups:
+            leads = list(Lead.objects.using(alias).filter(id__in=ids))
+            convs = [l for l in leads if _is_converted(l)]
+            closed = [l for l in leads if not _is_converted(l) and not _is_open(l)]
+            keepers, dups = {}, defaultdict(list)
+            # one keeper per member account; extra converted leads of the same account fold into it
+            for pid in {l.converted_user_profile_id for l in convs if l.converted_user_profile_id}:
+                same = sorted([l for l in convs if l.converted_user_profile_id == pid], key=rank, reverse=True)
+                keepers[pid] = same[0]
+                dups[pid].extend(same[1:])
+            loose = [l for l in convs if not l.converted_user_profile_id]
+            if not keepers and loose:
+                loose.sort(key=rank, reverse=True)
+                first = next((l for l in loose if not _is_placeholder(l)), loose[0])
+                keepers[None] = first
+                loose = [l for l in loose if l.id != first.id]
+            # converted leads without an account link, and closed leads: fold in only when exactly one keeper fits
+            for l in loose + closed:
+                fits = [pid for pid, k in keepers.items()
+                        if (l.existing_member_profile_id and l.existing_member_profile_id == pid)
+                        or (not _is_placeholder(l) and _names_match(k, l))]
+                if len(fits) == 1:
+                    dups[fits[0]].append(l)
+                else:
+                    ambiguous += 1
+            for pid, k in keepers.items():
+                if dups[pid]:
+                    plan.append((k, dups[pid]))
+        return plan, ambiguous
+
     def _merge(self, alias, keeper, dups, moved_total):
         from apps.tenant_core.models_crm import Lead, LeadStatusHistory
         entry = {'keeper': str(keeper.id), 'keeper_before': model_to_dict(keeper), 'removed': [], 'moved': []}
@@ -161,7 +208,8 @@ class Command(BaseCommand):
         for d in sorted(dups, key=_activity_at, reverse=True):
             # fill gaps on the main lead from the duplicate
             for f in ('last_name', 'email_normalized', 'branch_id', 'interested_program_id', 'fitness_goal', 'gender',
-                      'date_of_birth', 'occupation', 'area', 'referred_by_user_id', 'referred_by_name', 'campaign_reference'):
+                      'date_of_birth', 'occupation', 'area', 'referred_by_user_id', 'referred_by_name', 'campaign_reference',
+                      'converted_user_profile_id'):
                 if not getattr(keeper, f) and getattr(d, f):
                     setattr(keeper, f, getattr(d, f)); changed.add(f)
             if d.created_at and keeper.created_at and d.created_at < keeper.created_at:

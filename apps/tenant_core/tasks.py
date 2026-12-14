@@ -1055,3 +1055,25 @@ def trial_followthrough_periodic_task(self, tenant_slug: str = 'sweat', **kwargs
     except Exception as exc:
         logger.error('[TRIAL FOLLOW-THROUGH] failed: %s', exc, exc_info=True)
         return {'status': 'ERROR', 'error': str(exc)[:300]}
+
+
+@shared_task(
+    bind=True,
+    name='apps.tenant_core.tasks.member_lead_merge_nightly_task',
+    max_retries=0,
+    ignore_result=True,
+)
+def member_lead_merge_nightly_task(self, tenant_slug: str = 'sweat', **kwargs) -> dict:
+    """Nightly: keep one lead record per member (converted leads of the same member, and their closed
+    leads, are merged into one). Open leads are never touched. Writes a JSON backup of every merge."""
+    import io
+    from django.core.management import call_command
+    try:
+        out = io.StringIO()
+        call_command('merge_duplicate_leads', tenant=tenant_slug, scope='converted', stdout=out)
+        tail = out.getvalue().strip().splitlines()[-1:] or ['']
+        logger.info('[MEMBER LEAD MERGE] %s', tail[0])
+        return {'status': 'OK', 'summary': tail[0][:300]}
+    except Exception as exc:
+        logger.error('[MEMBER LEAD MERGE] failed: %s', exc, exc_info=True)
+        return {'status': 'ERROR', 'error': str(exc)[:300]}

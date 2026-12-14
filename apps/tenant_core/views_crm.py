@@ -389,6 +389,51 @@ def my_day_queryset(qs, user, bucket):
     qs = qs.filter(assigned_sales_user=user).exclude(current_status__in=MY_DAY_CLOSED_STATUSES)
     return qs.annotate(**annotations).filter(q).distinct()
 
+
+LEAD_CLOSED_STATUSES = ['CONVERTED', 'DEAL_DONE', 'SUBSCRIBED', 'LOST', 'NOT_INTERESTED', 'DEAL_FAILED', 'ARCHIVED']
+
+
+def superseded_member_lead_ids(alias):
+    """Converted leads whose person has an open lead (linked as existing member, or same phone and
+    first name). Small set; worked out in one query and cached for 5 minutes."""
+    from django.core.cache import cache
+    from django.db import connections
+    key = f'crm:superseded_member_leads:{alias}'
+    ids = cache.get(key)
+    if ids is not None:
+        return ids
+    closed = tuple(LEAD_CLOSED_STATUSES)
+    conv = "(c.current_status in ('CONVERTED','DEAL_DONE','SUBSCRIBED') or c.converted_user_profile_id is not null)"
+    opn = "o.converted_user_profile_id is null and o.current_status not in %s and o.id <> c.id and o.organization_id = c.organization_id"
+    sql = f"""
+        select c.id from {Lead._meta.db_table} c join {Lead._meta.db_table} o
+          on o.existing_member_profile_id = c.converted_user_profile_id
+         where {conv} and {opn}
+        union
+        select c.id from {Lead._meta.db_table} c join {Lead._meta.db_table} o
+          on o.phone_normalized = c.phone_normalized
+         and lower(split_part(o.first_name, ' ', 1)) = lower(split_part(c.first_name, ' ', 1))
+         where {conv} and {opn} and coalesce(c.phone_normalized, '') <> ''
+    """
+    try:
+        with connections[alias].cursor() as cur:
+            cur.execute(sql, [closed, closed])
+            ids = [r[0] for r in cur.fetchall()]
+    except Exception:
+        logger.exception('superseded member leads lookup failed')
+        return []
+    cache.set(key, ids, 300)
+    return ids
+
+
+def hide_superseded_member_leads(qs, alias):
+    """One row per person in the leads list: when a member (converted lead) enquires again, the open
+    enquiry lead is the one staff work, so the old converted lead is left out of the list while that
+    enquiry is open. It still opens directly and still shows under the Converted filter."""
+    ids = superseded_member_lead_ids(alias)
+    return qs.exclude(id__in=ids) if ids else qs
+
+
 class LeadViewSet(viewsets.ModelViewSet):
     serializer_class = LeadSerializer
     pagination_class = ConfigurablePageNumberPagination
@@ -644,6 +689,8 @@ class LeadViewSet(viewsets.ModelViewSet):
                 qs = qs.filter(current_status__in=['LOST', 'NOT_INTERESTED', 'DEAL_FAILED', 'ARCHIVED'])
             else:
                 qs = qs.filter(current_status=status_val)
+        if getattr(self, 'action', None) == 'list' and status_val not in ('CONVERTED', 'DEAL_DONE', 'SUBSCRIBED'):
+            qs = hide_superseded_member_leads(qs, alias)
 
         branch_ids_param = self.request.query_params.get('branch_ids')
         branch_id = self.request.query_params.get('branch_id') or self.request.query_params.get('branch')

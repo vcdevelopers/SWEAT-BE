@@ -674,6 +674,8 @@ else:
     CELERY_TASK_EAGER_PROPAGATES = False
 
 # Periodic task schedule (Celery Beat)
+from celery.schedules import crontab  # noqa: E402
+
 CELERY_BEAT_SCHEDULE = {
     'master-collect-resource-usage': {
         'task': 'apps.master.tasks.sync_all_tenant_resource_usage_async',
@@ -739,6 +741,10 @@ CELERY_BEAT_SCHEDULE = {
     'tenant-trial-followthrough': {
         'task': 'apps.tenant_core.tasks.trial_followthrough_periodic_task',
         'schedule': float(os.getenv('CELERY_SCHEDULE_TRIAL_FOLLOWTHROUGH_SECONDS', '3600.0')),  # hourly: 8pm reminder + next-day close-out
+    },
+    'tenant-member-lead-merge': {
+        'task': 'apps.tenant_core.tasks.member_lead_merge_nightly_task',
+        'schedule': crontab(hour=21, minute=30),  # 03:00 IST: one lead record per member
     },
 }
 

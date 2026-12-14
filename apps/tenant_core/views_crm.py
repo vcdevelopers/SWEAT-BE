@@ -1227,9 +1227,26 @@ class LeadViewSet(viewsets.ModelViewSet):
             }
             for lead in qs[:5]
         ]
+        # Current member (active/frozen package)? The form shows one "Already a member" row
+        # instead of every old lead record for the person.
+        member = None
+        try:
+            from .services_crm import current_member_profile_for_contact
+            mp = current_member_profile_for_contact(alias, org, phone, email)
+            if mp:
+                member = {
+                    'profile_id': str(mp.id),
+                    'user_id': str(mp.user_id),
+                    'full_name': f"{mp.first_name_snapshot or ''} {mp.last_name_snapshot or ''}".strip() or 'Member',
+                    'member_number': mp.member_number,
+                    'branch_name': mp.preferred_branch.name if mp.preferred_branch_id and mp.preferred_branch else None,
+                }
+        except Exception:
+            logger.exception('check_duplicates: member lookup failed')
         return Response({
-            'has_duplicate': len(matches) > 0,
+            'has_duplicate': len(matches) > 0 or member is not None,
             'matches': matches,
+            'member': member,
         })
 
     @action(detail=True, methods=['post'], url_path='transition-status')

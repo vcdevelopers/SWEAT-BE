@@ -200,6 +200,35 @@ def leads_matching_contact(qs, phone=None, email=None):
     return qs.filter(q)
 
 
+def current_member_profile_for_contact(alias, organization, phone=None, email=None):
+    """The UserProfile of a CURRENT member (active or frozen package) with this phone/email, else None.
+    A current member who enquires again is not a new sales lead: the enquiry is logged on their
+    record but never reopened as New Lead or handed to a sales rep. Expired members are not
+    current members, so their enquiry stays a normal (renewal) lead."""
+    from django.db.models import Func, F, Value, CharField
+    from .models_memberships import Membership
+    key = phone_match_key(phone)
+    mail = (email or '').strip().lower()
+    if not key and not mail:
+        return None
+    users = TenantUser.objects.using(alias).filter(organization=organization)
+    q = Q()
+    if key:
+        users = users.annotate(_phone_digits=Func(F('phone'), Value('[^0-9]'), Value(''), Value('g'),
+                                                  function='regexp_replace', output_field=CharField()))
+        # deactivated duplicates carry '.deact...' after the number, so endswith skips them
+        q |= Q(_phone_digits__endswith=key, phone__iregex=r'[0-9]$')
+    if mail:
+        q |= Q(email__iexact=mail)
+    user_ids = list(users.filter(q).values_list('id', flat=True)[:10])
+    if not user_ids:
+        return None
+    m = (Membership.objects.using(alias)
+         .filter(user_profile__user_id__in=user_ids, status__in=('ACTIVE', 'FROZEN'))
+         .select_related('user_profile').order_by('-created_at').first())
+    return m.user_profile if m else None
+
+
 def validate_lead_phone(phone: Optional[str], required: bool = True) -> Optional[str]:
     """
     Validates and normalizes an Indian mobile phone number to canonical E.164 (+91XXXXXXXXXX).
@@ -283,12 +312,57 @@ class CRMLeadService:
             # Rule: When an existing phone number or email submits a new inquiry, do NOT create a new row in Leads;
             # instead, update the existing Lead and log a new activity/touchpoint in their timeline.
             existing_lead = None
+            member_profile = None
             if deduplicate and (phone or email):
+                member_profile = current_member_profile_for_contact(alias, organization, phone, email)
+                # One person can have several old leads (legacy migration). Log the enquiry on their
+                # converted lead when there is one, so a member's old "Not interested" lead is not reopened.
                 existing_lead = (
                     leads_matching_contact(Lead.objects.using(alias).filter(organization=organization), phone, email)
-                    .order_by('-created_at')
+                    .annotate(_is_conv=models.Case(
+                        models.When(Q(current_status__in=('CONVERTED', 'DEAL_DONE', 'SUBSCRIBED')) | Q(converted_user_profile__isnull=False), then=0),
+                        default=1, output_field=models.IntegerField()))
+                    .order_by('_is_conv', '-created_at')
                     .first()
                 )
+
+            if member_profile and not existing_lead:
+                # Current member with no lead record: don't create a sales lead for them.
+                if block_if_duplicate:
+                    raise ValidationError(
+                        f"This person is already a member ({member_profile.first_name_snapshot or ''} {member_profile.last_name_snapshot or ''}".strip()
+                        + "). Open their member profile instead of creating a lead."
+                    )
+                lead = Lead.objects.using(alias).create(
+                    organization=organization,
+                    branch=branch,
+                    lead_source=lead_source,
+                    first_name=first_name,
+                    last_name=last_name,
+                    phone_normalized=phone,
+                    email_normalized=email,
+                    current_status='CONVERTED',
+                    converted_user_profile=member_profile,
+                    assigned_sales_user=None,
+                    last_inquiry_at=timezone.now(),
+                    inquiry_count=1,
+                    first_touch_source=getattr(lead_source, 'name', None) or 'Direct Inquiry',
+                    latest_touch_source=getattr(lead_source, 'name', None) or 'Direct Inquiry',
+                )
+                LeadStatusHistory.objects.using(alias).create(
+                    lead=lead, from_status=None, to_status='CONVERTED',
+                    reason_code='EXISTING_MEMBER_ENQUIRY',
+                    reason_text='Enquiry from a current member - kept out of the sales lead queue',
+                    changed_by_user=actor_user,
+                )
+                cls.record_lead_activity(
+                    lead=lead, activity_type='OTHER', outcome='Enquiry from existing member',
+                    notes=f"Enquiry received from a current member via {getattr(lead_source, 'name', None) or 'Direct Inquiry'}. Not added to the sales queue.",
+                    performed_by_user=actor_user, activity_at=timezone.now(),
+                    external_reference=attribution_data.get('external_lead_id') if attribution_data else None,
+                    actor_user=actor_user, db_alias=alias,
+                )
+                return lead
 
             if existing_lead:
                 if block_if_duplicate:
@@ -354,6 +428,8 @@ class CRMLeadService:
                 is_converted_lead = (
                     existing_lead.current_status in ('CONVERTED', 'DEAL_DONE', 'SUBSCRIBED')
                     or bool(getattr(existing_lead, 'converted_user_profile_id', None))
+                    # current member: never reopen as New Lead / reassign to sales
+                    or member_profile is not None
                 )
 
                 if not is_converted_lead:
@@ -568,7 +644,7 @@ class CRMLeadService:
                 cls.record_lead_activity(
                     lead=existing_lead,
                     activity_type='OTHER',
-                    outcome='Repeat Inquiry',
+                    outcome='Enquiry from existing member' if member_profile is not None else 'Repeat Inquiry',
                     notes='\n'.join(notes_lines),
                     performed_by_user=actor_user,
                     activity_at=timezone.now(),

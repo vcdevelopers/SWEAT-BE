@@ -133,6 +133,7 @@ class LeadSerializer(serializers.ModelSerializer):
             'assigned_branch',
             # Conversion & member linkage — system-managed
             'converted_user_profile',
+            'existing_member_profile',
             'converted_at',
             'conversion_locked',
             # Suppression flags — staff/compliance-only
@@ -300,6 +301,28 @@ class LeadSerializer(serializers.ModelSerializer):
                 can_book_trial = True
                 can_book_trial_reason = None
 
+            # Already a current member (extra-pack enquiry): sell to the existing member, never convert
+            data['existing_member'] = None
+            _emp_id = getattr(instance, 'existing_member_profile_id', None)
+            if _emp_id:
+                try:
+                    from .models_workforce import UserProfile as _UP
+                    from .models_memberships import Membership as _Mem
+                    _emp = _UP.objects.using(alias).select_related('user').filter(id=_emp_id).first()
+                    if _emp:
+                        _pk = list(_Mem.objects.using(alias)
+                                   .filter(user_profile=_emp, status__in=('ACTIVE', 'FROZEN', 'PENDING'))
+                                   .values_list('package__name', flat=True)[:5])
+                        _u = getattr(_emp, 'user', None)
+                        data['existing_member'] = {
+                            'member_id': str(_emp.id),
+                            'member_number': _emp.member_number,
+                            'full_name': f"{_emp.first_name_snapshot or getattr(_u, 'first_name', '') or ''} {_emp.last_name_snapshot or getattr(_u, 'last_name', '') or ''}".strip() or 'Member',
+                            'active_packages': [x for x in _pk if x],
+                        }
+                except Exception:
+                    data['existing_member'] = None
+
             data['action_eligibility'] = {
                 # Lost / Not-interested leads are closed but can be REOPENED (the CRM offers
                 # "Reopen Lead" / "click any stage to reactivate"). Returning False here made the
@@ -307,10 +330,10 @@ class LeadSerializer(serializers.ModelSerializer):
                 'can_move_stage': True,
                 'can_book_trial': can_book_trial,
                 'can_book_trial_reason': can_book_trial_reason,
-                'can_convert': not is_lost,
+                'can_convert': (not is_lost) and not data.get('existing_member'),
                 'can_takeover': not is_lost,
                 'can_view_lead': True,
-                'can_view_member_360': False,
+                'can_view_member_360': bool(data.get('existing_member')),
                 'is_terminal': is_lost,
                 'terminal_reason': instance.current_status if is_lost else None,
             }

@@ -180,6 +180,22 @@ def phone_match_key(phone) -> Optional[str]:
     return key
 
 
+def _is_placeholder_person_name(first, last) -> bool:
+    """Auto-generated names like 'Member 6139' / blank - safe to replace with a real name."""
+    f = (first or '').strip().lower()
+    l = (last or '').strip()
+    return (not f) or (f in ('member', 'lead', 'guest', 'user', 'customer') and (not l or l.isdigit()))
+
+
+def _same_person_name(lf, ll, uf, ul) -> bool:
+    """Loose same-person check on names: first names match (or one starts with the other)."""
+    a = (lf or '').strip().lower().split(' ')[0] if (lf or '').strip() else ''
+    b = (uf or '').strip().lower().split(' ')[0] if (uf or '').strip() else ''
+    if not a or not b:
+        return True
+    return a == b or a.startswith(b) or b.startswith(a)
+
+
 def leads_matching_contact(qs, phone=None, email=None):
     """Narrow a Lead queryset to leads with the same phone (compared digits-only, so
     '+919004708143', '9004708143', '09004708143', '91-9004-708143' all match) or the same email.
@@ -313,20 +329,42 @@ class CRMLeadService:
             # instead, update the existing Lead and log a new activity/touchpoint in their timeline.
             existing_lead = None
             member_profile = None
+            member_upsell = False
             if deduplicate and (phone or email):
                 member_profile = current_member_profile_for_contact(alias, organization, phone, email)
-                # One person can have several old leads (legacy migration). Log the enquiry on their
-                # converted lead when there is one, so a member's old "Not interested" lead is not reopened.
-                existing_lead = (
-                    leads_matching_contact(Lead.objects.using(alias).filter(organization=organization), phone, email)
-                    .annotate(_is_conv=models.Case(
-                        models.When(Q(current_status__in=('CONVERTED', 'DEAL_DONE', 'SUBSCRIBED')) | Q(converted_user_profile__isnull=False), then=0),
-                        default=1, output_field=models.IntegerField()))
-                    .order_by('_is_conv', '-created_at')
-                    .first()
-                )
+                if member_profile is not None:
+                    # Same program they already hold -> just log it on the member. A different program,
+                    # or an enquiry that doesn't say which program, is an extra-pack sales opportunity:
+                    # it goes to sales as a lead marked "existing member" (sold via Client 360).
+                    from .services_bookings import member_program_ids
+                    _prog = extra.get('interested_program')
+                    _prog_id = getattr(_prog, 'id', _prog)
+                    member_upsell = not (_prog_id and str(_prog_id) in {str(x) for x in member_program_ids(alias, member_profile)})
+                _contact_leads = leads_matching_contact(Lead.objects.using(alias).filter(organization=organization), phone, email)
+                _conv_q = Q(current_status__in=('CONVERTED', 'DEAL_DONE', 'SUBSCRIBED')) | Q(converted_user_profile__isnull=False)
+                if member_profile is not None and member_upsell:
+                    # Work the extra-pack enquiry on the person's non-converted lead (never reopen the converted one)
+                    existing_lead = _contact_leads.exclude(_conv_q).order_by('-created_at').first()
+                else:
+                    # One person can have several old leads (legacy migration). Log the enquiry on their
+                    # converted lead when there is one, so a member's old "Not interested" lead is not reopened.
+                    existing_lead = (
+                        _contact_leads
+                        .annotate(_is_conv=models.Case(models.When(_conv_q, then=0), default=1, output_field=models.IntegerField()))
+                        .order_by('_is_conv', '-created_at')
+                        .first()
+                    )
 
-            if member_profile and not existing_lead:
+            if member_profile is not None and member_upsell and not existing_lead:
+                if block_if_duplicate:
+                    raise ValidationError(
+                        f"This person is already a member ({member_profile.first_name_snapshot or ''} {member_profile.last_name_snapshot or ''}".strip()
+                        + "). Open their member profile and sell the extra pack there."
+                    )
+                # Falls through to normal new-lead creation, linked to the member
+                extra['existing_member_profile'] = member_profile
+
+            if member_profile and not member_upsell and not existing_lead:
                 # Current member with no lead record: don't create a sales lead for them.
                 if block_if_duplicate:
                     raise ValidationError(
@@ -428,9 +466,12 @@ class CRMLeadService:
                 is_converted_lead = (
                     existing_lead.current_status in ('CONVERTED', 'DEAL_DONE', 'SUBSCRIBED')
                     or bool(getattr(existing_lead, 'converted_user_profile_id', None))
-                    # current member: never reopen as New Lead / reassign to sales
-                    or member_profile is not None
+                    # current member enquiring about a program they already hold: log only
+                    or (member_profile is not None and not member_upsell)
                 )
+                if member_profile is not None and member_upsell and existing_lead.existing_member_profile_id != member_profile.id:
+                    existing_lead.existing_member_profile = member_profile
+                    update_fields.add('existing_member_profile')
 
                 if not is_converted_lead:
                     # Reactivate non-converted lead for a fresh sales cycle while preserving all prior history
@@ -644,7 +685,7 @@ class CRMLeadService:
                 cls.record_lead_activity(
                     lead=existing_lead,
                     activity_type='OTHER',
-                    outcome='Enquiry from existing member' if member_profile is not None else 'Repeat Inquiry',
+                    outcome=('Extra pack enquiry from existing member' if member_upsell else 'Enquiry from existing member') if member_profile is not None else 'Repeat Inquiry',
                     notes='\n'.join(notes_lines),
                     performed_by_user=actor_user,
                     activity_at=timezone.now(),
@@ -4149,6 +4190,7 @@ class LeadConversionService:
         branch,
         actor_user=None,
         db_alias: Optional[str] = None,
+        strict_identity: bool = False,
     ):
         """
         Resolve (or create) a TenantUser + UserProfile for the lead.
@@ -4195,8 +4237,27 @@ class LeadConversionService:
             )
 
         # Reuse existing
-        # Reuse existing
         existing_user = phone_user or email_user
+
+        # Guard (staff-initiated sales only): the phone/email already belongs to a member with a
+        # DIFFERENT name -> it is another person (e.g. a spouse's number typed on this lead).
+        # Selling here would put this lead's package on that member's account and rename them.
+        if existing_user and strict_identity and getattr(existing_user, 'user_type', None) != 'STAFF':
+            _prof = UserProfile.objects.using(alias).filter(user=existing_user).first()
+            _linked = bool(_prof and getattr(lead, 'existing_member_profile_id', None) == _prof.id)
+            if _prof and not _linked and not _is_placeholder_person_name(existing_user.first_name, existing_user.last_name):
+                from .models_memberships import Membership
+                if Membership.objects.using(alias).filter(user_profile=_prof).exists() and \
+                        not _same_person_name(lead.first_name, lead.last_name, existing_user.first_name, existing_user.last_name):
+                    _who = f"{existing_user.first_name or ''} {existing_user.last_name or ''}".strip()
+                    _lead_who = f"{lead.first_name or ''} {lead.last_name or ''}".strip() or 'this lead'
+                    _via = 'mobile number' if existing_user is phone_user else 'email'
+                    raise IdentityConflictError(
+                        f"This {_via} already belongs to member {_who} ({_prof.member_number or 'existing member'}). "
+                        f"If {_lead_who} is a different person, enter their own mobile number and email on the lead first. "
+                        f"If it is the same person, correct the name on the lead."
+                    )
+
         if existing_user:
             # Distinguish unprovisioned prospect from intentionally suspended/deactivated account
             is_intentionally_suspended = (
@@ -4228,7 +4289,14 @@ class LeadConversionService:
                     user_updated_fields.append('home_branch')
 
                 # Propagate lead's genuine customer name and promote to MEMBER user_type
-                if getattr(existing_user, 'user_type', None) != 'STAFF':
+                # A real member keeps their own name (a lead converting onto their account must not rename them)
+                _keep_member_name = (not _is_placeholder_person_name(existing_user.first_name, existing_user.last_name)
+                                     and getattr(existing_user, 'user_type', None) == 'MEMBER')
+                if getattr(existing_user, 'user_type', None) != 'STAFF' and _keep_member_name:
+                    if existing_user.user_type != 'MEMBER':
+                        existing_user.user_type = 'MEMBER'
+                        user_updated_fields.append('user_type')
+                elif getattr(existing_user, 'user_type', None) != 'STAFF':
                     if lead.first_name and existing_user.first_name != lead.first_name:
                         existing_user.first_name = lead.first_name
                         user_updated_fields.append('first_name')
@@ -4262,12 +4330,15 @@ class LeadConversionService:
                 if not profile.acquisition_source:
                     profile.acquisition_source = 'CRM_CONVERSION'
                     updated_fields.append('acquisition_source')
-                if lead.first_name and profile.first_name_snapshot != lead.first_name:
-                    profile.first_name_snapshot = lead.first_name
-                    updated_fields.append('first_name_snapshot')
-                if lead.last_name and profile.last_name_snapshot != lead.last_name:
-                    profile.last_name_snapshot = lead.last_name
-                    updated_fields.append('last_name_snapshot')
+                from .models_memberships import Membership as _Mem
+                if (_is_placeholder_person_name(profile.first_name_snapshot, profile.last_name_snapshot)
+                        or not _Mem.objects.using(alias).filter(user_profile=profile).exists()):
+                    if lead.first_name and profile.first_name_snapshot != lead.first_name:
+                        profile.first_name_snapshot = lead.first_name
+                        updated_fields.append('first_name_snapshot')
+                    if lead.last_name and profile.last_name_snapshot != lead.last_name:
+                        profile.last_name_snapshot = lead.last_name
+                        updated_fields.append('last_name_snapshot')
                 if profile.member_type != 'MEMBER':
                     profile.member_type = 'MEMBER'
                     updated_fields.append('member_type')
@@ -4725,7 +4796,22 @@ class LeadConversionService:
             branch=branch,
             actor_user=actor_user,
             db_alias=alias,
+            strict_identity=True,
         )
+        # Guard: same package already sold to this person in the last 24h (double conversion / two leads, one account)
+        from .models_memberships import Membership as _MemG
+        _dup = (_MemG.objects.using(alias)
+                .filter(user_profile=user_profile, package=pkg, status__in=('ACTIVE', 'PENDING', 'FROZEN'),
+                        created_at__gte=timezone.now() - timedelta(hours=24))
+                .select_related('source_order').first())
+        if _dup:
+            _nm = f"{user_profile.first_name_snapshot or ''} {user_profile.last_name_snapshot or ''}".strip() or 'This member'
+            _on = getattr(_dup.source_order, 'order_number', None)
+            raise ValidationError(
+                f"{_nm} ({user_profile.member_number or ''}) already bought {pkg.name} in the last 24 hours"
+                + (f" (order {_on})" if _on else "") + ". If this sale is for a different person, enter their own "
+                "mobile number and email on the lead. Otherwise no second sale is needed."
+            )
 
         # Note: PAR-Q completion is enforced at class booking, not during purchase checkout
 
@@ -5016,7 +5102,22 @@ class LeadConversionService:
                     branch=branch,
                     actor_user=actor_user,
                     db_alias=alias,
+                    strict_identity=True,
                 )
+                # Guard: same package already sold to this person in the last 24h (double conversion / two leads, one account)
+                from .models_memberships import Membership as _MemG
+                _dup = (_MemG.objects.using(alias)
+                        .filter(user_profile=user_profile, package=pkg, status__in=('ACTIVE', 'PENDING', 'FROZEN'),
+                                created_at__gte=timezone.now() - timedelta(hours=24))
+                        .select_related('source_order').first())
+                if _dup:
+                    _nm = f"{user_profile.first_name_snapshot or ''} {user_profile.last_name_snapshot or ''}".strip() or 'This member'
+                    _on = getattr(_dup.source_order, 'order_number', None)
+                    raise ValidationError(
+                        f"{_nm} ({user_profile.member_number or ''}) already bought {pkg.name} in the last 24 hours"
+                        + (f" (order {_on})" if _on else "") + ". If this sale is for a different person, enter their own "
+                        "mobile number and email on the lead. Otherwise no second sale is needed."
+                    )
 
                 # ── Build order items_data ──────────────────────────────────
                 unit_price = package_price.base_price

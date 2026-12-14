@@ -181,6 +181,16 @@ class Lead(models.Model):
         related_name='converted_from_leads',
         db_column='converted_user_profile_id',
     )
+    # Set when the person behind this lead is already a current member (active/frozen package).
+    # Such a lead is an extra-pack enquiry: staff sell to the existing member (Client 360),
+    # never "Convert to Member", so no duplicate member/account is created.
+    existing_member_profile = models.ForeignKey(
+        UserProfile,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='existing_member_leads',
+    )
     do_not_contact = models.BooleanField(default=False)
     consent_whatsapp = models.BooleanField(default=True)
     consent_email = models.BooleanField(default=True)

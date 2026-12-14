@@ -265,6 +265,26 @@ class MembershipLifecycleService:
                 reason="Initial package activation",
             )
 
+            # An existing member bought an extra pack: close their open "existing member" enquiry leads
+            try:
+                from django.db import transaction as _tx
+                from .models_crm import Lead as _Lead, LeadStatusHistory as _LSH
+                with _tx.atomic(using=alias):
+                    for _l in (_Lead.objects.using(alias)
+                               .filter(existing_member_profile_id=membership.user_profile_id)
+                               .exclude(current_status__in=('CONVERTED', 'DEAL_DONE', 'SUBSCRIBED'))):
+                        _old = _l.current_status
+                        _l.current_status = 'CONVERTED'
+                        _l.save(using=alias, update_fields=['current_status', 'updated_at'])
+                        _LSH.objects.using(alias).create(
+                            lead=_l, from_status=_old, to_status='CONVERTED', reason_code='EXTRA_PACK_PURCHASED',
+                            reason_text=f"Existing member bought {package.name} (order {order.order_number})",
+                            changed_by_user=created_by_user,
+                        )
+            except Exception:
+                import logging as _lg
+                _lg.getLogger(__name__).exception('closing existing-member leads failed for membership %s', membership.id)
+
             # Auditing & Outbox
             record_business_audit(
                 organization=order.branch.organization,

@@ -311,6 +311,76 @@ def get_member_sessions_summary(profile: UserProfile, active_m: Membership = Non
     return home_sessions, cross_sessions, detailed_balances
 
 
+def _attach_renewal_remarks(results: list, page_qs, alias: str) -> None:
+    """Attach manual renewal_remark and latest CallSession disposition to serialized member rows."""
+    if not results:
+        return
+    from .models_crm import CallSession
+
+    profiles = list(page_qs)
+    suffix_to_profile_ids: dict[str, list[str]] = {}
+    profile_map: dict[str, UserProfile] = {}
+
+    for row in results:
+        pid = str(row.get('id', ''))
+        digits = ''.join(ch for ch in (row.get('phone') or '') if ch.isdigit())
+        if len(digits) >= 7:
+            suffix = digits[-10:]
+            suffix_to_profile_ids.setdefault(suffix, []).append(pid)
+
+    for p in profiles:
+        profile_map[str(p.id)] = p
+
+    latest_call_by_suffix: dict[str, dict] = {}
+    call_count_by_suffix: dict[str, int] = {}
+    if suffix_to_profile_ids:
+        phone_q = Q()
+        for suffix in suffix_to_profile_ids:
+            phone_q |= Q(user_phone_number__endswith=suffix)
+        sessions = (
+            CallSession.objects.using(alias)
+            .filter(phone_q)
+            .order_by('-disposition_submitted_at', '-created_at')
+            .only('user_phone_number', 'disposition', 'disposition_notes', 'disposition_submitted_at', 'created_at')
+        )
+        for s in sessions:
+            s_digits = ''.join(ch for ch in (s.user_phone_number or '') if ch.isdigit())
+            s_suffix = s_digits[-10:] if len(s_digits) >= 7 else ''
+            if s_suffix and s_suffix in suffix_to_profile_ids:
+                call_count_by_suffix[s_suffix] = call_count_by_suffix.get(s_suffix, 0) + 1
+                if s.disposition and s_suffix not in latest_call_by_suffix:
+                    ts = s.disposition_submitted_at or s.created_at
+                    latest_call_by_suffix[s_suffix] = {
+                        'disposition': s.disposition,
+                        'notes': s.disposition_notes or '',
+                        'at': ts.isoformat() if ts else None,
+                    }
+
+    for row in results:
+        pid = str(row.get('id', ''))
+        p = profile_map.get(pid)
+        row['renewal_remark'] = (getattr(p, 'renewal_remark', '') or '') if p else ''
+        upd = getattr(p, 'renewal_remark_updated_at', None) if p else None
+        row['renewal_remark_updated_at'] = upd.isoformat() if upd else None
+
+        fu = getattr(p, 'renewal_followup_at', None) if p else None
+        row['renewal_followup_at'] = fu.isoformat() if fu else None
+        assignee = getattr(p, 'renewal_assigned_to', None) if p else None
+        row['renewal_assigned_to_id'] = str(assignee.id) if assignee else None
+        row['renewal_assigned_to_name'] = (
+            (f"{assignee.first_name} {assignee.last_name}".strip() or assignee.email)
+            if assignee else None
+        )
+
+        digits = ''.join(ch for ch in (row.get('phone') or '') if ch.isdigit())
+        suffix = digits[-10:] if len(digits) >= 7 else ''
+        call_info = latest_call_by_suffix.get(suffix)
+        row['latest_call_disposition'] = call_info['disposition'] if call_info else None
+        row['latest_call_notes'] = call_info['notes'] if call_info else None
+        row['latest_call_at'] = call_info['at'] if call_info else None
+        row['call_count'] = call_count_by_suffix.get(suffix, 0)
+
+
 def serialize_member(profile: UserProfile, alias: str = 'default', compact: bool = False, request=None, requesting_user=None) -> dict:
     user = profile.user
     first_name = profile.first_name_snapshot or getattr(user, 'first_name', '')
@@ -2729,6 +2799,7 @@ class MemberViewSet(viewsets.ViewSet):
 
         is_compact = request.query_params.get('compact') == 'true'
         results = [serialize_member(p, alias, compact=is_compact, request=request) for p in page_qs]
+        _attach_renewal_remarks(results, page_qs, alias)
 
         # If client explicitly specifies flat format
         if request.query_params.get('format') == 'flat':
@@ -3124,6 +3195,73 @@ class MemberViewSet(viewsets.ViewSet):
     # -------------------------------------------------------------------------
 
     @action(detail=True, methods=['post'], url_path='renew')
+    @action(detail=True, methods=['post', 'patch'], url_path='renewal-remark')
+    def renewal_remark(self, request, pk=None):
+        """Save or update a manual renewal remark on a member profile."""
+        alias = _get_db(request)
+        org = _get_org(request)
+        profile = self.get_member_profile(alias, org, pk)
+        if not profile:
+            return Response({'detail': 'Member not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        remark = request.data.get('remark', '')
+        if not isinstance(remark, str):
+            return Response({'error': 'remark must be a string.'}, status=status.HTTP_400_BAD_REQUEST)
+        remark = remark.strip()[:1000]
+
+        profile.renewal_remark = remark
+        profile.renewal_remark_updated_at = timezone.now()
+        profile.save(using=alias, update_fields=['renewal_remark', 'renewal_remark_updated_at'])
+
+        return Response({
+            'id': str(profile.id),
+            'renewal_remark': profile.renewal_remark,
+            'renewal_remark_updated_at': profile.renewal_remark_updated_at.isoformat(),
+        }, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post', 'patch'], url_path='renewal-followup')
+    def renewal_followup(self, request, pk=None):
+        """Set/clear renewal follow-up date and/or claim renewal ownership."""
+        alias = _get_db(request)
+        org = _get_org(request)
+        profile = self.get_member_profile(alias, org, pk)
+        if not profile:
+            return Response({'detail': 'Member not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        update_fields = []
+        if 'followup_at' in request.data:
+            raw_dt = request.data.get('followup_at')
+            if raw_dt in (None, ''):
+                profile.renewal_followup_at = None
+            else:
+                try:
+                    dt = datetime.fromisoformat(str(raw_dt).replace('Z', '+00:00'))
+                    if timezone.is_naive(dt):
+                        dt = timezone.make_aware(dt, timezone.get_current_timezone())
+                    profile.renewal_followup_at = dt
+                except (ValueError, TypeError):
+                    return Response({'error': 'Invalid followup_at ISO datetime.'}, status=status.HTTP_400_BAD_REQUEST)
+            update_fields.append('renewal_followup_at')
+
+        claim = bool(request.data.get('claim', False))
+        if claim and not profile.renewal_assigned_to and getattr(request.user, 'is_authenticated', False):
+            profile.renewal_assigned_to = request.user
+            update_fields.append('renewal_assigned_to')
+
+        if update_fields:
+            profile.save(using=alias, update_fields=update_fields)
+
+        assignee = profile.renewal_assigned_to
+        return Response({
+            'id': str(profile.id),
+            'renewal_followup_at': profile.renewal_followup_at.isoformat() if profile.renewal_followup_at else None,
+            'renewal_assigned_to_id': str(assignee.id) if assignee else None,
+            'renewal_assigned_to_name': (
+                (f"{assignee.first_name} {assignee.last_name}".strip() or assignee.email)
+                if assignee else None
+            ),
+        }, status=status.HTTP_200_OK)
+
     def renew(self, request, pk=None):
         """
         Canonical Membership Renewal:

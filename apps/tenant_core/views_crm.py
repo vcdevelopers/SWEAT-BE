@@ -618,15 +618,27 @@ class LeadViewSet(viewsets.ModelViewSet):
             'interested_program', 'referred_by_user', 'commercial_profile', 'converted_user_profile'
         ).prefetch_related('attributions')
         # Surface each lead's most recent call outcome (disposition) in the list without N+1.
-        from django.db.models import OuterRef, Subquery
+        from django.db.models import Count, OuterRef, Subquery, IntegerField, Value
         from django.db.models.functions import Coalesce
         from .models_crm import CallSession
         _latest_call = CallSession.objects.filter(lead=OuterRef('pk')).exclude(
             disposition=''
         ).exclude(disposition__isnull=True).order_by('-disposition_submitted_at', '-started_at', '-id')
+        _call_count_sq = (
+            CallSession.objects.filter(lead=OuterRef('pk'))
+            .values('lead')
+            .annotate(cnt=Count('id'))
+            .values('cnt')[:1]
+        )
+        _next_followup = SalesFollowupTask.objects.filter(
+            lead=OuterRef('pk'), status='PENDING'
+        ).order_by('due_at', 'id')
         qs = qs.annotate(
             _last_call_disposition=Subquery(_latest_call.values('disposition')[:1]),
             _last_call_at=Subquery(_latest_call.values('disposition_submitted_at')[:1]),
+            _call_count=Coalesce(Subquery(_call_count_sq, output_field=IntegerField()), Value(0)),
+            _next_followup_at=Subquery(_next_followup.values('due_at')[:1]),
+            _next_followup_task_id=Subquery(_next_followup.values('id')[:1]),
             _effective_inquiry_at=Coalesce('last_inquiry_at', 'created_at'),
         )
         if org:
@@ -5052,6 +5064,8 @@ class InAppNotificationViewSet(viewsets.ModelViewSet):
         alias = _get_db(self.request)
         org = _get_org(self.request)
         user = self.request.user
+        from .services_renewal_alerts import generate_renewal_and_followup_alerts
+        generate_renewal_and_followup_alerts(alias, org)
         qs = InAppNotification.objects.using(alias).filter(user=user)
         if org:
             qs = qs.filter(organization=org)

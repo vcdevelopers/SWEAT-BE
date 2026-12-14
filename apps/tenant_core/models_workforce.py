@@ -74,6 +74,16 @@ class UserProfile(models.Model):
     acquisition_source = models.CharField(max_length=30, null=True, blank=True)
     member_status = models.CharField(max_length=20, choices=MEMBER_STATUSES, default='ACTIVE', null=True, blank=True)
     legacy_reference = models.CharField(max_length=150, null=True, blank=True)
+    renewal_remark = models.TextField(blank=True, default='')
+    renewal_remark_updated_at = models.DateTimeField(null=True, blank=True)
+    renewal_assigned_to = models.ForeignKey(
+        'TenantUser',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='assigned_renewal_members',
+    )
+    renewal_followup_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
 

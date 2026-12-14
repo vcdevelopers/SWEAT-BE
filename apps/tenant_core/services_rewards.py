@@ -409,8 +409,10 @@ class ReferralRewardService:
         else:
             max_points_by_ceiling = Decimal('0.00')
 
-        # Allowed points is min(available, ceiling)
+        # Allowed points is min(available, ceiling); nothing can be used while rewards are switched off
         allowed_points = max(Decimal('0.00'), min(available_points, max_points_by_ceiling))
+        if not config['is_enabled']:
+            allowed_points = Decimal('0.00')
         allowed_monetary_discount = (allowed_points * point_value).quantize(Decimal('0.01'))
         # Ensure discount does not exceed 80% due to any rounding
         allowed_monetary_discount = min(allowed_monetary_discount, max_discount_allowed)
@@ -425,6 +427,7 @@ class ReferralRewardService:
             'max_redeemable_discount': allowed_monetary_discount,
             'min_cash_payable': min_cash_payable,
             'point_value_rupees': point_value,
+            'is_enabled': config['is_enabled'],
         }
 
     @classmethod
@@ -463,6 +466,8 @@ class ReferralRewardService:
         net_before_points = max(Decimal('0.00'), (order.subtotal or Decimal('0.00')) - (order.discount_amount or Decimal('0.00')))
         if net_before_points <= Decimal('0.00'):
             raise ValidationError("Order payable amount is zero; no points can be redeemed.")
+        if not cls.get_reward_config(organization=org, db_alias=alias)['is_enabled']:
+            raise ValidationError("Reward coins are switched off, so coins cannot be used right now.")
 
         calc = cls.calculate_max_redeemable_points(
             order_amount=net_before_points,

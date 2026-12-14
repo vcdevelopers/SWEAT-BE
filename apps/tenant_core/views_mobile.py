@@ -291,6 +291,12 @@ def _evaluate_reward_points_redemption(points_to_redeem, net_before_points, prof
         db_alias=db_alias,
     )
 
+    if not calc.get('is_enabled', True):
+        raise ValidationError({
+            'detail': 'Reward coins are not available right now. Please continue without coins.',
+            'code': 'REWARDS_DISABLED',
+        })
+
     if requested_pts > calc['max_redeemable_points']:
         raise ValidationError({
             'detail': f"Maximum {calc['max_redemption_percent']}% of the order amount can be paid with coins. "

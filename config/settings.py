@@ -736,6 +736,10 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'apps.tenant_core.tasks.send_membership_expiry_reminders_periodic_task',
         'schedule': float(os.getenv('CELERY_SCHEDULE_MEMBERSHIP_REMINDER_SECONDS', '86400.0')),  # daily
     },
+    'tenant-trial-followthrough': {
+        'task': 'apps.tenant_core.tasks.trial_followthrough_periodic_task',
+        'schedule': float(os.getenv('CELERY_SCHEDULE_TRIAL_FOLLOWTHROUGH_SECONDS', '3600.0')),  # hourly: 8pm reminder + next-day close-out
+    },
 }
 
 

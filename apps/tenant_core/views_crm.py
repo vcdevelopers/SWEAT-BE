@@ -342,6 +342,53 @@ class ConfigurablePageNumberPagination(PageNumberPagination):
     max_page_size = 1000
 
 
+
+MY_DAY_CLOSED_STATUSES = ['CONVERTED', 'DEAL_DONE', 'SUBSCRIBED', 'LOST', 'NOT_INTERESTED']
+MY_DAY_CONTACT_TYPES = ['CALL', 'WHATSAPP', 'EMAIL', 'VISIT', 'MEETING', 'FOLLOW_UP', 'PAYMENT_LINK']
+
+
+def my_day_bucket_q(bucket, now=None):
+    """Q for a rep's My Day list (applied to their own open leads):
+    NOT_CONTACTED: enquired in the last 30 days and nobody has called/messaged them since that enquiry
+    DUE_TODAY:     a follow-up due today
+    OVERDUE:       a follow-up due before today, or a first-response deadline missed in the last 7 days
+    TRIALS:        a trial today, or a past trial still not marked attended / no-show
+    ALL:           any of the above"""
+    from datetime import datetime, timedelta
+    from django.db.models import Exists, OuterRef
+    from django.db.models.functions import Coalesce
+    from .models_crm import LeadActivity, CallSession, TrialBooking
+    now = now or timezone.now()
+    today = timezone.localdate()
+    day_start = timezone.make_aware(datetime.combine(today, datetime.min.time()))
+    day_end = day_start + timedelta(days=1)
+    last_enq = Coalesce(OuterRef('last_inquiry_at'), OuterRef('created_at'))
+    contacted = (Exists(LeadActivity.objects.filter(lead=OuterRef('pk'), activity_type__in=MY_DAY_CONTACT_TYPES,
+                                                    activity_at__gte=last_enq))
+                 | Exists(CallSession.objects.filter(lead=OuterRef('pk'), started_at__gte=last_enq)))
+    q_new = Q(_my_enquiry_at__gte=now - timedelta(days=30)) & ~Q(_my_contacted=True)
+    q_due = Q(followup_tasks__status='PENDING', followup_tasks__due_at__gte=day_start, followup_tasks__due_at__lt=day_end)
+    q_over = (Q(followup_tasks__status='PENDING', followup_tasks__due_at__lt=day_start)
+              | Q(response_sla_status='BREACHED', _my_enquiry_at__gte=now - timedelta(days=7)))
+    q_trial = Q(_my_trial=True)
+    trial_open = TrialBooking.objects.filter(lead=OuterRef('pk'), status__in=['BOOKED', 'CONFIRMED', 'SCHEDULED']).exclude(
+        confirmation_status__in=['CANCELLED', 'DECLINED'])
+    annotations = {
+        '_my_enquiry_at': Coalesce('last_inquiry_at', 'created_at'),
+        '_my_contacted': contacted,
+        '_my_trial': Exists(trial_open.filter(scheduled_start__lt=day_end, scheduled_start__gte=now - timedelta(days=30))),
+    }
+    bucket = (bucket or 'ALL').upper()
+    q = {'NEW': q_new, 'NOT_CONTACTED': q_new, 'DUE_TODAY': q_due, 'OVERDUE': q_over, 'TRIALS': q_trial}.get(
+        bucket, q_new | q_due | q_over | q_trial)
+    return annotations, q
+
+
+def my_day_queryset(qs, user, bucket):
+    annotations, q = my_day_bucket_q(bucket)
+    qs = qs.filter(assigned_sales_user=user).exclude(current_status__in=MY_DAY_CLOSED_STATUSES)
+    return qs.annotate(**annotations).filter(q).distinct()
+
 class LeadViewSet(viewsets.ModelViewSet):
     serializer_class = LeadSerializer
     pagination_class = ConfigurablePageNumberPagination
@@ -625,23 +672,7 @@ class LeadViewSet(viewsets.ModelViewSet):
 
         my_day = self.request.query_params.get('my_day')
         if my_day and str(my_day).lower() in ('true', '1'):
-            today = timezone.localdate()
-            qs = qs.filter(assigned_sales_user=self.request.user).exclude(
-                current_status__in=['CONVERTED', 'DEAL_DONE', 'SUBSCRIBED', 'LOST', 'NOT_INTERESTED']
-            )
-            bucket = str(self.request.query_params.get('my_day_bucket') or 'ALL').upper()
-            if bucket == 'NEW':
-                qs = qs.filter(current_status='NEW_LEAD')
-            elif bucket == 'DUE_TODAY':
-                qs = qs.filter(followup_tasks__status='PENDING', followup_tasks__due_at__date=today).distinct()
-            elif bucket == 'OVERDUE':
-                qs = qs.filter(Q(followup_tasks__status='PENDING', followup_tasks__due_at__date__lt=today) | Q(response_sla_status='BREACHED')).distinct()
-            else:
-                qs = qs.filter(
-                    Q(current_status='NEW_LEAD') |
-                    Q(followup_tasks__status='PENDING', followup_tasks__due_at__date__lte=today) |
-                    Q(response_sla_status='BREACHED')
-                ).distinct()
+            qs = my_day_queryset(qs, self.request.user, self.request.query_params.get('my_day_bucket') or 'ALL')
         else:
             assigned_to_me = self.request.query_params.get('assigned_to_me')
             if assigned_to_me and str(assigned_to_me).lower() in ('true', '1'):
@@ -991,25 +1022,16 @@ class LeadViewSet(viewsets.ModelViewSet):
         if request.user and getattr(request.user, 'is_authenticated', False):
             try:
                 today = timezone.localdate()
-                my_day_base = Lead.objects.using(alias).filter(
-                    organization=org,
-                    assigned_sales_user=request.user
-                ).exclude(current_status__in=['CONVERTED', 'DEAL_DONE', 'SUBSCRIBED', 'LOST', 'NOT_INTERESTED'])
-
-                my_day_new = my_day_base.filter(current_status='NEW_LEAD').count()
-                my_day_due = my_day_base.filter(followup_tasks__status='PENDING', followup_tasks__due_at__date=today).distinct().count()
-                my_day_over = my_day_base.filter(Q(followup_tasks__status='PENDING', followup_tasks__due_at__date__lt=today) | Q(response_sla_status='BREACHED')).distinct().count()
-                my_day_tot = my_day_base.filter(
-                    Q(current_status='NEW_LEAD') |
-                    Q(followup_tasks__status='PENDING', followup_tasks__due_at__date__lte=today) |
-                    Q(response_sla_status='BREACHED')
-                ).distinct().count()
-
+                my_day_base = Lead.objects.using(alias).filter(organization=org)
+                def _cnt(b):
+                    return my_day_queryset(my_day_base, request.user, b).count()
                 my_day_metrics = {
-                    'total': my_day_tot,
-                    'new_leads': my_day_new,
-                    'due_today': my_day_due,
-                    'overdue': my_day_over,
+                    'total': _cnt('ALL'),
+                    'new_leads': _cnt('NOT_CONTACTED'),
+                    'not_contacted': _cnt('NOT_CONTACTED'),
+                    'due_today': _cnt('DUE_TODAY'),
+                    'overdue': _cnt('OVERDUE'),
+                    'trials': _cnt('TRIALS'),
                 }
             except Exception as e:
                 pass

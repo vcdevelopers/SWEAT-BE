@@ -1026,3 +1026,32 @@ def gate_health_periodic_task(self, tenant_slug: str = 'sweat', **kwargs) -> dic
     except Exception as exc:
         logger.error('[GATE HEALTH] failed: %s', exc, exc_info=True)
         return {'status': 'ERROR', 'error': str(exc)[:300]}
+
+
+@shared_task(
+    bind=True,
+    name='apps.tenant_core.tasks.trial_followthrough_periodic_task',
+    max_retries=0,
+    ignore_result=True,
+)
+def trial_followthrough_periodic_task(self, tenant_slug: str = 'sweat', **kwargs) -> dict:
+    """Hourly: evening reminder to reps to mark today's trials, and next-day auto close-out
+    (attended when the gate/attendance shows they came, otherwise no-show + rebook follow-up)."""
+    from apps.master.models_tenant import Tenant
+    from apps.tenant_core.context import tenant_database_context
+    from config.routers import get_tenant_db_alias
+    from apps.tenant_core import services_trial_followthrough as tf
+    try:
+        tenant = Tenant.objects.using('default').filter(slug=tenant_slug).first()
+        if not tenant:
+            return {'status': 'NO_TENANT'}
+        with tenant_database_context(tenant.id):
+            alias = get_tenant_db_alias()
+            closed = tf.close_unmarked_trials(alias)
+            closed.pop('items', None)
+            reminded = tf.remind_unmarked_trials(alias)
+        logger.info('[TRIAL FOLLOW-THROUGH] closed=%s reminded=%s', closed, reminded)
+        return {'status': 'OK', 'closed': closed, 'reminded': reminded}
+    except Exception as exc:
+        logger.error('[TRIAL FOLLOW-THROUGH] failed: %s', exc, exc_info=True)
+        return {'status': 'ERROR', 'error': str(exc)[:300]}

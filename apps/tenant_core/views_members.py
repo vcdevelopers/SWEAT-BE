@@ -322,7 +322,15 @@ def serialize_member(profile: UserProfile, alias: str = 'default', compact: bool
     if profile.date_of_birth:
         today = timezone.now().date()
         dob = profile.date_of_birth
-        age = today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+        if isinstance(dob, str):
+            # Just saved from the edit form: still the raw '1993-10-23' text until reloaded
+            from django.utils.dateparse import parse_date
+            try:
+                dob = parse_date(dob[:10])
+            except ValueError:
+                dob = None
+        if dob:
+            age = today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
 
     # Authoritative operational membership (prefers unexpired ACTIVE, then FROZEN, then latest)
     today = timezone.now().date()

@@ -1249,6 +1249,49 @@ class LeadViewSet(viewsets.ModelViewSet):
             'member': member,
         })
 
+    @action(detail=True, methods=['post'], url_path='claim')
+    def claim(self, request, pk=None):
+        """'Take this lead': a rep opening a lead that isn't theirs (e.g. from the duplicate check).
+        Unassigned, or the owner has left -> it becomes the rep's. Owned by an active colleague ->
+        409 with the owner's name (a manager transfers it). Converted -> points to the member.
+        Looks the lead up directly (not via get_queryset), since reps can't see others' leads."""
+        alias = _get_db(request)
+        org = _get_org(request)
+        lead = Lead.objects.using(alias).filter(organization=org, id=pk).select_related(
+            'assigned_sales_user', 'branch', 'converted_user_profile').first()
+        if not lead:
+            return Response({'error': 'Lead not found.'}, status=status.HTTP_404_NOT_FOUND)
+        permitted = get_user_effective_branch_ids(request.user, alias)
+        if permitted is not None and lead.branch_id and str(lead.branch_id) not in permitted:
+            return Response({'error': f"This lead belongs to {lead.branch.name if lead.branch else 'another branch'}, which you don't have access to."},
+                            status=status.HTTP_403_FORBIDDEN)
+        name = f"{lead.first_name or ''} {lead.last_name or ''}".strip() or 'This lead'
+        if lead.current_status in ('CONVERTED', 'DEAL_DONE', 'SUBSCRIBED') or lead.converted_user_profile_id:
+            return Response({'error': f"{name} is already a member. Open their member profile.",
+                             'code': 'ALREADY_MEMBER', 'member_id': str(lead.converted_user_profile_id) if lead.converted_user_profile_id else None},
+                            status=status.HTTP_409_CONFLICT)
+        owner = lead.assigned_sales_user
+        if owner and owner.id == request.user.id:
+            return Response(LeadSerializer(lead, context={'request': request}).data)
+        owner_gone = owner is None or owner.status != 'ACTIVE' or not owner.is_login_allowed or '.deact' in (owner.email or '')
+        if not owner_gone:
+            owner_name = f"{owner.first_name or ''} {owner.last_name or ''}".strip() or owner.email
+            return Response({'error': f"{name} is {owner_name}'s lead. Ask your manager to transfer it if you should take it.",
+                             'code': 'OWNED_BY_COLLEAGUE', 'owner_name': owner_name, 'status': lead.current_status},
+                            status=status.HTTP_409_CONFLICT)
+        from .services_lead_assignment import LeadAssignmentEligibilityService, LeadAssignmentExecutionService
+        ok, why = LeadAssignmentEligibilityService.validate_assignee_eligibility(
+            organization=org, user=request.user, branch=lead.branch, db_alias=alias)
+        if not ok:
+            return Response({'error': f"You can't take leads: {why}"}, status=status.HTTP_403_FORBIDDEN)
+        prev = f"{owner.first_name or ''} {owner.last_name or ''}".strip() if owner else None
+        LeadAssignmentExecutionService.execute_assignment(
+            lead=lead, assigned_to_user=request.user, assignment_source='MANUAL', assignment_strategy='CLAIM',
+            reason=(f"Taken by rep (previous owner {prev} has left)" if prev else "Taken by rep (was unassigned)"),
+            actor_user=request.user, db_alias=alias)
+        lead.refresh_from_db(using=alias)
+        return Response(LeadSerializer(lead, context={'request': request}).data)
+
     @action(detail=True, methods=['post'], url_path='transition-status')
     def transition_status(self, request, pk=None):
         lead = self.get_object()

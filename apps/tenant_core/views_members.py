@@ -3391,6 +3391,17 @@ class MemberViewSet(viewsets.ViewSet):
             payment_provider = request.data.get('payment_provider', 'CARD')
             payment_method = request.data.get('payment_method', payment_provider or 'CARD')
             is_cash = str(payment_provider).upper() == 'CASH' or str(payment_method).upper() == 'CASH'
+            # Cash is admin-only (hard block, 2026-12-15)
+            if is_cash:
+                from .security_utils import assert_can_accept_cash
+                from rest_framework.exceptions import PermissionDenied as _CashPD
+                try:
+                    assert_can_accept_cash(request, provider=payment_provider, payment_method=payment_method)
+                except _CashPD as _cash_e:
+                    return Response(
+                        {'error': str(_cash_e), 'code': 'CASH_ADMIN_ONLY'},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
             is_link = str(payment_provider).upper() in ('PAYMENT_LINK', 'LINK') or str(payment_method).upper() in ('PAYMENT_LINK', 'LINK')
             payment_amount = request.data.get('payment_amount')
             pay_amt = Decimal(str(payment_amount)) if payment_amount is not None else order.total_amount
@@ -3788,6 +3799,17 @@ class MemberViewSet(viewsets.ViewSet):
             payment_provider = request.data.get('payment_provider', 'CARD')
             payment_method = request.data.get('payment_method', 'CARD')
             is_cash = str(payment_provider).upper() == 'CASH' or str(payment_method).upper() == 'CASH'
+            # Cash is admin-only (hard block, 2026-12-15)
+            if is_cash:
+                from .security_utils import assert_can_accept_cash
+                from rest_framework.exceptions import PermissionDenied as _CashPD
+                try:
+                    assert_can_accept_cash(request, provider=payment_provider, payment_method=payment_method)
+                except _CashPD as _cash_e:
+                    return Response(
+                        {'error': str(_cash_e), 'code': 'CASH_ADMIN_ONLY'},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
             is_link = str(payment_provider).upper() in ('PAYMENT_LINK', 'LINK') or str(payment_method).upper() in ('PAYMENT_LINK', 'LINK')
             payment_amount = request.data.get('payment_amount')
             pay_amt = Decimal(str(payment_amount)) if payment_amount is not None else order.total_amount
@@ -5247,6 +5269,14 @@ class MemberViewSet(viewsets.ViewSet):
         payment_method = request.data.get('payment_method') or 'CASH'
         provider = request.data.get('provider') or ('CASH' if str(payment_method).upper() == 'CASH' else 'INTERNAL_TERMINAL')
         idempotency_key = request.data.get('idempotency_key') or request.headers.get('Idempotency-Key')
+
+        # Cash is admin-only (hard block, 2026-12-15)
+        from .security_utils import assert_can_accept_cash
+        from rest_framework.exceptions import PermissionDenied as _CashPD
+        try:
+            assert_can_accept_cash(request, provider=provider, payment_method=payment_method)
+        except _CashPD as _cash_e:
+            return Response({'error': str(_cash_e), 'code': 'CASH_ADMIN_ONLY'}, status=status.HTTP_403_FORBIDDEN)
 
         if not order_id:
             # Pick first order with outstanding balance

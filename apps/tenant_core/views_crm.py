@@ -2507,6 +2507,18 @@ class LeadViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_403_FORBIDDEN,
                 )
 
+            # Cash is admin-only (hard block, 2026-12-15)
+            from .security_utils import assert_can_accept_cash
+            try:
+                assert_can_accept_cash(
+                    request, provider=payment_provider, payment_method=request.data.get('payment_method')
+                )
+            except PermissionDenied as e:
+                return Response(
+                    {'error': str(e), 'code': 'CASH_ADMIN_ONLY'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
         try:
             channel = request.data.get('channel', 'STAFF')
             result = LeadConversionService.execute_conversion(

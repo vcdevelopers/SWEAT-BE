@@ -229,6 +229,16 @@ class CommerceService:
             if amt <= Decimal('0.00'):
                 raise ValidationError("Payment amount must be greater than zero.")
 
+            # Stamp who recorded this payment (name + role) so the UI shows the
+            # real person instead of a generic 'Staff'.
+            txn_metadata = dict(metadata or {})
+            if actor is not None and not txn_metadata.get('recorded_by_name'):
+                try:
+                    from .security_utils import build_recorded_by_metadata
+                    txn_metadata.update(build_recorded_by_metadata(actor, alias=alias))
+                except Exception:
+                    pass
+
             # Create payment record
             txn = PaymentTransaction(
                 order=order,
@@ -241,7 +251,7 @@ class CommerceService:
                 currency=order.currency,
                 status='SUCCESS',
                 paid_at=timezone.now(),
-                metadata=metadata or {},
+                metadata=txn_metadata,
             )
             txn.save(using=alias)
 

@@ -7,6 +7,7 @@ from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
+from rest_framework.exceptions import PermissionDenied
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 
@@ -709,6 +710,13 @@ class OrderViewSet(viewsets.ModelViewSet):
 
         if not amount:
             return Response({'error': 'amount is required'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Cash is admin-only (hard block)
+        from .security_utils import assert_can_accept_cash
+        try:
+            assert_can_accept_cash(request, provider=provider, payment_method=payment_method)
+        except PermissionDenied as e:
+            return Response({'error': str(e)}, status=status.HTTP_403_FORBIDDEN)
 
         try:
             txn, invoice = CommerceService.record_payment(

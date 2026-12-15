@@ -5226,6 +5226,20 @@ class LeadConversionService:
                     from .models_crm import LeadConversion, SalesFollowupTask
 
                     # Record PENDING payment transaction (awaiting approval)
+                    from .security_utils import build_recorded_by_metadata
+                    _rb = build_recorded_by_metadata(actor_user, alias=alias)
+                    _rb_name = _rb.get('recorded_by_name', '')
+                    cash_meta = {
+                        'cash_recorded_by': str(actor_user.id) if actor_user else '',
+                        'cash_recorded_by_name': _rb_name,
+                        'cash_recorded_at': timezone.now().isoformat(),
+                        'branch_id': str(branch.id),
+                        'branch_name': branch.name,
+                        'receiving_agent_id': str(actor_user.id) if actor_user else '',
+                        'receiving_agent_name': _rb_name,
+                        'notes': f"Cash collection awaiting approval: {amount} {order.currency}",
+                    }
+                    cash_meta.update(_rb)  # recorded_by_name / _email / _role / _id
                     cash_txn = PaymentTransaction.objects.using(alias).create(
                         order=order,
                         user_profile=user_profile,
@@ -5235,17 +5249,7 @@ class LeadConversionService:
                         currency=order.currency,
                         status='PENDING',
                         paid_at=None,
-                        metadata={
-                            'cash_recorded_by': str(actor_user.id) if actor_user else '',
-                            'cash_recorded_by_name': getattr(actor_user, 'display_name', '') if actor_user else '',
-                            'recorded_by_name': getattr(actor_user, 'display_name', '') if actor_user else '',
-                            'cash_recorded_at': timezone.now().isoformat(),
-                            'branch_id': str(branch.id),
-                            'branch_name': branch.name,
-                            'receiving_agent_id': str(actor_user.id) if actor_user else '',
-                            'receiving_agent_name': getattr(actor_user, 'display_name', '') if actor_user else '',
-                            'notes': f"Cash collection awaiting approval: {amount} {order.currency}",
-                        }
+                        metadata=cash_meta,
                     )
 
                     req = AdminApprovalService.create_approval_request(

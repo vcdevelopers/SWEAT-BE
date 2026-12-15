@@ -61,6 +61,112 @@ def get_user_role_codes(request, user=None) -> Set[str]:
     return role_codes
 
 
+# Roles permitted to accept/record CASH payments. Cash is admin-only (hard block)
+# per business decision 2026-12-15 — sales reps / trainers must hand cash to an admin.
+CASH_ACCEPT_ROLE_CODES: frozenset = frozenset({'ORG_ADMIN', 'SUPER_ADMIN', 'TENANT_ADMIN'})
+
+
+# Human-friendly labels for staff roles, shown on payment cards etc.
+ROLE_DISPLAY_LABELS: Dict[str, str] = {
+    'SUPER_ADMIN': 'Super Admin',
+    'TENANT_ADMIN': 'Admin',
+    'ORG_ADMIN': 'Admin',
+    'FINANCE_ADMIN': 'Finance',
+    'BRANCH_MANAGER': 'Branch Manager',
+    'SALES_MANAGER': 'Sales Manager',
+    'SALES_REP': 'Sales',
+    'FRONT_DESK': 'Front Desk',
+    'HYBRID_TRAINERS': 'Trainer',
+    'TRAINER': 'Trainer',
+}
+# Priority order when a user holds several roles (highest authority first).
+_ROLE_PRIORITY = [
+    'SUPER_ADMIN', 'TENANT_ADMIN', 'ORG_ADMIN', 'FINANCE_ADMIN',
+    'BRANCH_MANAGER', 'SALES_MANAGER', 'SALES_REP', 'FRONT_DESK',
+    'HYBRID_TRAINERS', 'TRAINER',
+]
+
+
+def primary_role_label(role_codes) -> str:
+    """Pick the highest-authority role and return its human label."""
+    codes = set(role_codes or [])
+    for code in _ROLE_PRIORITY:
+        if code in codes:
+            return ROLE_DISPLAY_LABELS[code]
+    # Fall back to any remaining code, title-cased
+    for code in codes:
+        return ROLE_DISPLAY_LABELS.get(code, str(code).replace('_', ' ').title())
+    return ''
+
+
+def actor_display_name(actor) -> str:
+    """Best available human name for a staff user."""
+    if actor is None:
+        return ''
+    name = (getattr(actor, 'display_name', None)
+            or f"{getattr(actor, 'first_name', '') or ''} {getattr(actor, 'last_name', '') or ''}".strip()
+            or getattr(actor, 'email', '') or '')
+    return name
+
+
+def build_recorded_by_metadata(actor, alias=None) -> Dict[str, str]:
+    """Return metadata identifying who recorded a payment (name + role).
+
+    Safe/no-op ({}) when actor is missing. Used to stamp payment_transactions
+    so the UI can show the real person instead of a generic 'Staff'.
+    """
+    if actor is None:
+        return {}
+    md: Dict[str, str] = {
+        'recorded_by_id': str(getattr(actor, 'id', '') or ''),
+        'recorded_by_name': actor_display_name(actor),
+        'recorded_by_email': getattr(actor, 'email', '') or '',
+    }
+    try:
+        from .models_rbac import RoleAssignment
+        a = alias or getattr(actor, '_db_alias', None) or 'default'
+        codes = list(
+            RoleAssignment.objects.using(a)
+            .filter(user=actor, is_active=True)
+            .values_list('role__code', flat=True)
+        )
+        label = primary_role_label(codes)
+        if label:
+            md['recorded_by_role'] = label
+    except Exception as exc:  # never block a payment over a label lookup
+        logger.warning('build_recorded_by_metadata role lookup failed for actor=%s: %s',
+                       getattr(actor, 'id', None), exc)
+    return md
+
+
+def is_cash_payment(provider=None, payment_method=None) -> bool:
+    """True when either provider or method denotes a cash payment."""
+    return str(provider or '').strip().upper() == 'CASH' or str(payment_method or '').strip().upper() == 'CASH'
+
+
+def assert_can_accept_cash(request, provider=None, payment_method=None, user=None) -> None:
+    """Hard-block: only org admins (or platform super admins) may record CASH.
+
+    No-op for non-cash payments. Raises DRF PermissionDenied otherwise.
+    """
+    if not is_cash_payment(provider, payment_method):
+        return
+    actor = user or getattr(request, 'user', None)
+    if getattr(actor, 'is_superuser', False):
+        return
+    roles = get_user_role_codes(request, user=actor)
+    if roles & CASH_ACCEPT_ROLE_CODES:
+        return
+    from rest_framework.exceptions import PermissionDenied
+    logger.warning(
+        'Cash payment blocked for non-admin user=%s roles=%s',
+        getattr(actor, 'id', None), sorted(roles),
+    )
+    raise PermissionDenied(
+        'Cash payments can only be recorded by an admin. Please ask an admin to record this cash payment.'
+    )
+
+
 def _resolve_db_alias(request=None, user=None, db_alias: Optional[str] = None) -> str:
     if db_alias:
         return db_alias

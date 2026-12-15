@@ -34,6 +34,7 @@ class PaymentTransactionSerializer(serializers.ModelSerializer):
     branch_id = serializers.ReadOnlyField(source='order.branch.id')
     member_name = serializers.SerializerMethodField()
     recorded_by_name = serializers.SerializerMethodField()
+    recorded_by_role = serializers.SerializerMethodField()
     approved_by_name = serializers.SerializerMethodField()
     approval_status = serializers.SerializerMethodField()
 
@@ -44,7 +45,7 @@ class PaymentTransactionSerializer(serializers.ModelSerializer):
             'user_profile', 'member_name', 'provider', 'payment_method',
             'provider_transaction_id', 'idempotency_key', 'amount',
             'currency', 'status', 'paid_at', 'recorded_by_name',
-            'approved_by_name', 'approval_status', 'metadata',
+            'recorded_by_role', 'approved_by_name', 'approval_status', 'metadata',
             'created_at', 'updated_at',
         ]
         read_only_fields = ['id', 'created_at', 'updated_at']
@@ -58,7 +59,13 @@ class PaymentTransactionSerializer(serializers.ModelSerializer):
 
     def get_recorded_by_name(self, obj):
         if isinstance(obj.metadata, dict):
-            return obj.metadata.get('recorded_by_name') or obj.metadata.get('cash_recorded_by_name') or obj.metadata.get('recorded_by') or ''
+            return (obj.metadata.get('recorded_by_name') or obj.metadata.get('cash_recorded_by_name')
+                    or obj.metadata.get('receiving_agent_name') or obj.metadata.get('recorded_by') or '')
+        return ''
+
+    def get_recorded_by_role(self, obj):
+        if isinstance(obj.metadata, dict):
+            return obj.metadata.get('recorded_by_role') or ''
         return ''
 
     def get_approved_by_name(self, obj):

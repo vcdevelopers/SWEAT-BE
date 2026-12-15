@@ -760,6 +760,89 @@ class RazorpayPaymentFinalizerService:
                     'end_date': _rm.end_date.isoformat() if (_rm and _rm.end_date) else None,
                 }
 
+            # FREEZE / PASSPORT orders (self-service, order_type='OTHER') carry their action in notes
+            # and have no PACKAGE line-item to activate. Apply them here so the RECOVERY/WEBHOOK path
+            # also fulfils them (previously only checkout/verify did). Idempotent; a failure is logged
+            # and reported, never rolls back the recorded payment.
+            import json as _ajson
+            try:
+                _ameta = _ajson.loads(order.notes) if order.notes else {}
+            except Exception:
+                _ameta = {}
+            _action = str(_ameta.get('action_type') or '').upper()
+
+            if _action == 'FREEZE' or order.order_type == 'FREEZE':
+                from .models_memberships import MembershipFreeze as _MF
+                from datetime import datetime as _dt2
+                _fm = Membership.objects.using(alias).filter(id=_ameta.get('membership_id')).first() if _ameta.get('membership_id') else None
+                if not _fm and order.user_profile:
+                    _fm = Membership.objects.using(alias).filter(user_profile=order.user_profile).order_by('-created_at').first()
+                _ff, _fu = _ameta.get('freeze_from'), _ameta.get('freeze_until')
+                _falready = bool(_fm) and _MF.objects.using(alias).filter(membership=_fm, reason_text__contains=order.order_number).exists()
+                _fapplied, _ferr = False, None
+                if _fm and _ff and _fu and not _falready:
+                    try:
+                        with transaction.atomic(using=alias):
+                            MembershipLifecycleService.apply_freeze(
+                                membership=_fm,
+                                freeze_from=_dt2.strptime(str(_ff)[:10], '%Y-%m-%d').date(),
+                                freeze_until=_dt2.strptime(str(_fu)[:10], '%Y-%m-%d').date(),
+                                reason_text=f"Self-service paid freeze (Order {order.order_number})",
+                                approved_by_user=actor_user, db_alias=alias,
+                            )
+                        _fapplied = True
+                    except Exception as _fe:
+                        _ferr = str(_fe)
+                        logger.error("Paid FREEZE order %s could not be applied: %s", order.order_number, _fe)
+                elif not _fm:
+                    _ferr = 'Membership for this freeze order was not found.'
+                return {
+                    'status': 'PAID', 'order_id': str(order.id), 'order_number': order.order_number,
+                    'order_type': order.order_type, 'freeze_applied': _fapplied,
+                    'already_applied': _falready, 'error': _ferr,
+                }
+
+            if _action == 'PASSPORT' or order.order_type == 'PASSPORT':
+                from .models_memberships import MembershipEntitlement as _ME, MembershipEntitlementLedger as _MEL
+                from decimal import Decimal as _Dec
+                _pm = Membership.objects.using(alias).filter(id=_ameta.get('membership_id')).first() if _ameta.get('membership_id') else None
+                if not _pm and order.user_profile:
+                    _pm = Membership.objects.using(alias).filter(user_profile=order.user_profile, status='ACTIVE').order_by('-created_at').first()
+                _qty = _Dec(str(_ameta.get('quantity', 1) or 1))
+                _palready = _MEL.objects.using(alias).filter(reason_code='PASSPORT_TOPUP_PURCHASE', reason_text__contains=order.order_number).exists()
+                _papplied, _perr = False, None
+                if _pm and not _palready:
+                    try:
+                        with transaction.atomic(using=alias):
+                            _pe = _ME.objects.using(alias).filter(membership=_pm, entitlement_type__in=['CROSS_BRANCH_SESSION', 'CROSS_BRANCH']).first()
+                            if _pe:
+                                _pe.allocated_units = (_pe.allocated_units or _Dec('0.00')) + _qty
+                                _pe.status = 'ACTIVE'
+                                _pe.save(using=alias, update_fields=['allocated_units', 'status', 'updated_at'])
+                            else:
+                                _pe = _ME.objects.using(alias).create(
+                                    membership=_pm, entitlement_type='CROSS_BRANCH_SESSION',
+                                    allocated_units=_qty, consumed_units=_Dec('0.00'),
+                                    valid_from=_pm.start_date, valid_until=_pm.end_date, status='ACTIVE',
+                                )
+                            _MEL.objects.using(alias).create(
+                                membership_entitlement=_pe, transaction_type='ALLOCATION', units=_qty,
+                                reason_code='PASSPORT_TOPUP_PURCHASE',
+                                reason_text=f"Paid passport purchase (Order {order.order_number})",
+                                balance_after=_pe.remaining_units, created_by_user=actor_user,
+                            )
+                        _papplied = True
+                    except Exception as _pe2:
+                        _perr = str(_pe2)
+                        logger.error("Paid PASSPORT order %s could not be applied: %s", order.order_number, _pe2)
+                elif not _pm:
+                    _perr = 'Active membership for this passport order was not found.'
+                return {
+                    'status': 'PAID', 'order_id': str(order.id), 'order_number': order.order_number,
+                    'order_type': order.order_type, 'passport_applied': _papplied,
+                    'already_applied': _palready, 'error': _perr,
+                }
+
             # Activate membership if not active
             membership = existing_membership
             if not membership:

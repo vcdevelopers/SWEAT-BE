@@ -21,10 +21,18 @@ logger = logging.getLogger(__name__)
 
 def resolve_alert_recipients(alias: str, org, assigned_user=None, branch=None) -> list:
     """Return [assigned_user], else branch managers for branch, else ORG_ADMINs."""
-    if assigned_user is not None and getattr(assigned_user, 'is_active', True):
+    if assigned_user is not None and getattr(assigned_user, 'status', 'ACTIVE') == 'ACTIVE':
         return [assigned_user]
 
-    from .models_govern import TenantUser, UserBranch
+    from .models_users import TenantUser, UserBranch
+
+    def _by_role(role_code):
+        return (
+            TenantUser.objects.using(alias)
+            .filter(status='ACTIVE',
+                    role_assignments__role__code=role_code,
+                    role_assignments__status='ACTIVE')
+        )
 
     if branch is not None:
         branch_user_ids = list(
@@ -33,15 +41,14 @@ def resolve_alert_recipients(alias: str, org, assigned_user=None, branch=None) -
             .values_list('user_id', flat=True)
         )
         managers = list(
-            TenantUser.objects.using(alias)
-            .filter(is_active=True, role__code='BRANCH_MANAGER')
+            _by_role('BRANCH_MANAGER')
             .filter(Q(id__in=branch_user_ids) | Q(home_branch=branch))
             .distinct()
         )
         if managers:
             return managers
 
-    org_qs = TenantUser.objects.using(alias).filter(is_active=True, role__code='ORG_ADMIN')
+    org_qs = _by_role('ORG_ADMIN').distinct()
     if org is not None:
         org_qs = org_qs.filter(organization=org)
     return list(org_qs[:10])

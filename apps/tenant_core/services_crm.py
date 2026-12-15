@@ -5224,7 +5224,6 @@ class LeadConversionService:
                         MembershipStatusHistory, MembershipPackageHistory,
                     )
                     from .models_crm import LeadConversion, SalesFollowupTask
-                    from datetime import timedelta, datetime
 
                     # Record PENDING payment transaction (awaiting approval)
                     cash_txn = PaymentTransaction.objects.using(alias).create(

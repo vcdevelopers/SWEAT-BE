@@ -4758,6 +4758,10 @@ class MobileCheckoutOrderView(APIView):
                     db_alias=alias,
                 )
                 rzp_order_id = rzp_order['id']
+                # Persist the Razorpay order id so the reconciler can recover payments
+                # even if the app never calls back to verify (prevents paid-but-stuck orders).
+                order.gateway_order_id = rzp_order_id
+                order.save(using=alias, update_fields=['gateway_order_id', 'updated_at'])
         else:
             amount_paise = 0
             rzp_order_id = f"order_free_{order.order_number}"
@@ -7104,6 +7108,10 @@ class MobileMembershipRenewView(APIView):
                     db_alias=alias,
                 )
                 rzp_order_id = rzp_order['id']
+                # Persist the Razorpay order id so the reconciler can recover payments
+                # even if the app never calls back to verify (prevents paid-but-stuck orders).
+                order.gateway_order_id = rzp_order_id
+                order.save(using=alias, update_fields=['gateway_order_id', 'updated_at'])
             except Exception as e:
                 logger.error("Razorpay order creation failed for renewal: %s", e)
                 rzp_order_id = f"order_test_{order.order_number}"
@@ -7440,6 +7448,10 @@ class MobileMembershipUpgradeView(APIView):
                     db_alias=alias,
                 )
                 rzp_order_id = rzp_order['id']
+                # Persist the Razorpay order id so the reconciler can recover payments
+                # even if the app never calls back to verify (prevents paid-but-stuck orders).
+                order.gateway_order_id = rzp_order_id
+                order.save(using=alias, update_fields=['gateway_order_id', 'updated_at'])
             except Exception as e:
                 logger.error("Razorpay order creation failed for upgrade: %s", e)
                 rzp_order_id = f"order_test_{order.order_number}"
@@ -7671,6 +7683,10 @@ class MobileMembershipExtendView(APIView):
                     db_alias=alias,
                 )
                 rzp_order_id = rzp_order['id']
+                # Persist the Razorpay order id so the reconciler can recover payments
+                # even if the app never calls back to verify (prevents paid-but-stuck orders).
+                order.gateway_order_id = rzp_order_id
+                order.save(using=alias, update_fields=['gateway_order_id', 'updated_at'])
             except Exception as e:
                 logger.error("Razorpay order creation failed for extension: %s", e)
                 rzp_order_id = f"order_test_{order.order_number}"
@@ -7850,6 +7866,10 @@ class MobileMembershipReactivationView(APIView):
                     db_alias=alias,
                 )
                 rzp_order_id = rzp_order['id']
+                # Persist the Razorpay order id so the reconciler can recover payments
+                # even if the app never calls back to verify (prevents paid-but-stuck orders).
+                order.gateway_order_id = rzp_order_id
+                order.save(using=alias, update_fields=['gateway_order_id', 'updated_at'])
             except Exception as e:
                 logger.error("Razorpay order creation failed for reactivation: %s", e)
                 rzp_order_id = f"order_test_{order.order_number}"
@@ -8081,6 +8101,10 @@ class MobileMembershipFreezeView(APIView):
                     db_alias=alias,
                 )
                 rzp_order_id = rzp_order['id']
+                # Persist the Razorpay order id so the reconciler can recover payments
+                # even if the app never calls back to verify (prevents paid-but-stuck orders).
+                order.gateway_order_id = rzp_order_id
+                order.save(using=alias, update_fields=['gateway_order_id', 'updated_at'])
             except Exception as e:
                 logger.error("Razorpay order creation failed for freeze: %s", e)
                 rzp_order_id = f"order_test_{order.order_number}"
@@ -8420,6 +8444,10 @@ class MobilePassportTopupView(APIView):
                     db_alias=alias,
                 )
                 rzp_order_id = rzp_order['id']
+                # Persist the Razorpay order id so the reconciler can recover payments
+                # even if the app never calls back to verify (prevents paid-but-stuck orders).
+                order.gateway_order_id = rzp_order_id
+                order.save(using=alias, update_fields=['gateway_order_id', 'updated_at'])
             except Exception as e:
                 logger.error("Razorpay passport order creation failed: %s", e)
 

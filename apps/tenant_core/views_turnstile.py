@@ -380,6 +380,84 @@ class TurnstileActiveTokensView(APIView):
                 'direction': 'EXIT' if ap.status == 'CONSUMED_ENTERED' else 'BOTH',
             })
 
+        # EXIT SAFETY NET: a member who has already ENTERED must always be able to scan OUT, even
+        # hours after their class ended (members commonly linger — stretching, showers, etc.). The
+        # windowed lists above drop a pass 60 min after class end, which silently leaves a member
+        # unable to open the OUT gate. Here we re-include every still-inside pass that was entered
+        # TODAY as an EXIT-only token valid until end of day, so the exit reader always recognises
+        # it. Bounded to today so old never-exited passes are not resurrected. Purely additive and
+        # exit-only — it never affects entry.
+        try:
+            today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            end_of_day = now.replace(hour=23, minute=59, second=59, microsecond=0)
+            entered_passes = (
+                AccessPass.objects.using(alias)
+                .filter(
+                    branch=branch,
+                    status='CONSUMED_ENTERED',
+                    consumed_at__gte=today_start,
+                )
+                .select_related(
+                    'user_profile',
+                    'booking__occurrence__class_template__category',
+                    'trial_booking__lead',
+                )
+            )
+            for ap in entered_passes:
+                if ap.id in seen_pass_ids:
+                    continue
+                qr_token = get_access_pass_qr_token(ap, secret_key)
+                if not qr_token:
+                    continue
+                seen_pass_ids.add(ap.id)
+
+                bk = getattr(ap, 'booking', None)
+                tr = getattr(ap, 'trial_booking', None)
+                occ = getattr(bk, 'occurrence', None) if bk is not None else (
+                    getattr(tr, 'class_occurrence', None) if tr is not None else None
+                )
+                class_tpl = getattr(occ, 'class_template', None) if occ else None
+
+                profile = ap.user_profile
+                if profile is not None:
+                    display_name = (
+                        f"{getattr(profile, 'first_name_snapshot', '')} "
+                        f"{getattr(profile, 'last_name_snapshot', '')}"
+                    ).strip() or getattr(profile, 'member_number', '') or 'Member'
+                elif tr is not None:
+                    lead = getattr(tr, 'lead', None)
+                    display_name = (
+                        f"{getattr(lead, 'first_name', '')} {getattr(lead, 'last_name', '')}".strip()
+                        if lead else ''
+                    ) or 'Trial Guest'
+                else:
+                    display_name = 'Member'
+
+                category = getattr(class_tpl, 'category', None) if class_tpl else None
+                category_code = (getattr(category, 'code', '') or '').strip()
+                occ_start = getattr(occ, 'start_at', None)
+
+                token_list.append({
+                    'token': qr_token,
+                    'pass_id': str(ap.id),
+                    'user_id': 'P' + str(ap.id).replace('-', '')[:7],
+                    'display_name': display_name,
+                    'class_name': (getattr(class_tpl, 'name', None) if class_tpl else None) or 'Class',
+                    'class_category_code': category_code,
+                    'occurrence_start': occ_start.isoformat() if occ_start else (
+                        ap.valid_from.isoformat() if ap.valid_from else now.isoformat()
+                    ),
+                    'valid_from': ap.valid_from.isoformat() if ap.valid_from else today_start.isoformat(),
+                    'valid_until': end_of_day.isoformat(),
+                    'pass_status': ap.status,
+                    'direction': 'EXIT',
+                })
+        except Exception as _exit_net_err:
+            logger.warning(
+                'active-tokens exit safety-net failed for branch %s: %s',
+                getattr(branch, 'name', '?'), _exit_net_err,
+            )
+
         # Also return recently cancelled tokens so terminals revoke them within 60s
         revoke_cutoff = now - timedelta(hours=_REVOKE_WINDOW_HOURS)
         revoked_passes = (

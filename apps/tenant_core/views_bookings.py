@@ -2058,7 +2058,13 @@ class TurnstileVerifyPunchView(APIView):
                 or target_trial.confirmation_status in ('CANCELLED', 'DECLINED')
             )
         )
-        if access_pass.status in ('CANCELLED', 'EXPIRED') or trial_invalid or (access_pass.valid_until and now > access_pass.valid_until):
+        # A member who has already ENTERED must ALWAYS be able to EXIT — never trap someone inside,
+        # even long after the class ended or if the booking/trial was later cancelled. Only ENTRY
+        # scans are gated by expiry/cancellation; EXIT of an entered pass is always allowed.
+        allow_exit_for_entered = (direction == 'EXIT' and access_pass.status == 'CONSUMED_ENTERED')
+        if not allow_exit_for_entered and (
+            access_pass.status in ('CANCELLED', 'EXPIRED') or trial_invalid or (access_pass.valid_until and now > access_pass.valid_until)
+        ):
             if access_pass.status not in ('CANCELLED', 'EXPIRED'):
                 access_pass.status = 'CANCELLED' if trial_invalid else 'EXPIRED'
                 access_pass.save(using=alias, update_fields=['status'])

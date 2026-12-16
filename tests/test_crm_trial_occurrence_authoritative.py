@@ -591,15 +591,36 @@ class CRMTrialOccurrenceAuthoritativeTests(TestCase):
         self.assertEqual(resp2.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("already has an active trial", resp2.data.get('error', '').lower())
 
-    def test_15_successful_booking_changes_lead_to_trial_booked(self):
-        """15. Successful booking changes Lead status to TRIAL_BOOKED."""
-        self.client.post(
+    def test_15_crm_booking_confirms_trial_and_changes_lead_status(self):
+        """15. CRM booking confirms the trial immediately and sets Lead to TRIAL_CONFIRMED."""
+        resp = self.client.post(
             '/api/v1/tenant/trial-bookings/',
             {'lead_id': str(self.lead.id), 'class_occurrence_id': str(self.occ_valid.id), 'branch_id': str(self.branch_a1.id)},
             **self.auth_headers(self.token_admin, self.branch_a1)
         )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp.data['status'], 'CONFIRMED')
+        self.assertEqual(resp.data['confirmation_status'], 'CONFIRMED')
         self.lead.refresh_from_db(using='tenant_test')
-        self.assertEqual(self.lead.current_status, 'TRIAL_BOOKED')
+        self.assertEqual(self.lead.current_status, 'TRIAL_CONFIRMED')
+
+    def test_crm_lead_book_trial_confirms_immediately(self):
+        """Booking a trial from the CRM lead action does not require separate approval."""
+        resp = self.client.post(
+            f'/api/v1/tenant/leads/{self.lead.id}/book-trial/',
+            {
+                'branch_id': str(self.branch_a1.id),
+                'class_occurrence_id': str(self.occ_valid.id),
+                'scheduled_start': self.start_dt.isoformat(),
+                'scheduled_end': self.end_dt.isoformat(),
+            },
+            **self.auth_headers(self.token_admin, self.branch_a1)
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp.data['status'], 'CONFIRMED')
+        self.assertEqual(resp.data['confirmation_status'], 'CONFIRMED')
+        self.lead.refresh_from_db(using='tenant_test')
+        self.assertEqual(self.lead.current_status, 'TRIAL_CONFIRMED')
 
     def test_16_failed_booking_does_not_change_lead_status(self):
         """16. If booking fails (e.g. invalid occurrence), Lead status remains unchanged."""

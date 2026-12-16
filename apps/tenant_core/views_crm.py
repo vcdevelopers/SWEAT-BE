@@ -1529,6 +1529,7 @@ class LeadViewSet(viewsets.ModelViewSet):
                 booking_source=request.data.get('booking_source', 'WEB'),
                 notes=request.data.get('notes'),
                 actor_user=request.user,
+                confirm_upfront=True,
                 db_alias=alias,
             )
             resp_data = TrialBookingSerializer(trial).data
@@ -3147,11 +3148,6 @@ class TrialBookingViewSet(viewsets.ModelViewSet):
             scheduled_start = parse_datetime(start_str) if start_str else None
             scheduled_end = parse_datetime(end_str) if end_str else None
 
-            confirm_upfront = bool(
-                request.data.get('confirm_upfront')
-                or request.data.get('is_confirmed')
-                or request.data.get('confirmation_status') == 'CONFIRMED'
-            )
             trial = CRMLeadService.book_trial(
                 lead=lead,
                 branch=branch,
@@ -3162,7 +3158,7 @@ class TrialBookingViewSet(viewsets.ModelViewSet):
                 booking_source=request.data.get('booking_source', 'FRONT_DESK'),
                 notes=request.data.get('notes'),
                 actor_user=request.user,
-                confirm_upfront=confirm_upfront,
+                confirm_upfront=True,
                 db_alias=alias,
             )
             resp_data = TrialBookingSerializer(trial).data

@@ -7629,11 +7629,35 @@ class MobileMembershipExtendView(APIView):
             return Response({'detail': 'This extension is not available on the app. Please contact studio administration.', 'code': 'EXTENSION_NOT_PERMITTED'}, status=status.HTTP_403_FORBIDDEN)
 
         branch = active_m.home_branch
+
+        # Reward coins (app wallet) on the payable total; deducted only once PAID.
+        from rest_framework.exceptions import ValidationError as _DRFValErr
+        points_to_redeem = request.data.get('points_to_redeem') or request.data.get('points')
+        points_redeemed = Decimal('0.00')
+        reward_discount = Decimal('0.00')
+        if points_to_redeem:
+            try:
+                points_redeemed, reward_discount, _ = _evaluate_reward_points_redemption(
+                    points_to_redeem=points_to_redeem,
+                    net_before_points=total_fee,
+                    profile=profile,
+                    org=active_m.organization,
+                    db_alias=alias,
+                )
+            except _DRFValErr as ve:
+                err_detail = ve.detail if isinstance(ve.detail, dict) else {'detail': str(ve)}
+                return Response(err_detail, status=status.HTTP_400_BAD_REQUEST)
+            except Exception as e:
+                return Response({'detail': f"Coin redemption error: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
+        ext_net_payable = max(Decimal('0.00'), total_fee - reward_discount)
+
         metadata_dict = {
             'action_type': 'VALIDITY_EXTENSION',
             'membership_id': str(active_m.id),
             'days': days,
             'reason': reason,
+            'points_redeemed': str(points_redeemed) if points_redeemed > Decimal('0.00') else None,
+            'reward_discount': str(reward_discount) if reward_discount > Decimal('0.00') else None,
         }
 
         with transaction.atomic(using=alias):
@@ -7647,8 +7671,9 @@ class MobileMembershipExtendView(APIView):
                 status='PENDING_PAYMENT',
                 subtotal=matched_base_fee,
                 discount_amount=Decimal('0.00'),
+                reward_amount=reward_discount,
                 tax_amount=tax_amount,
-                total_amount=total_fee,
+                total_amount=ext_net_payable,
                 currency='INR',
                 notes=json.dumps(metadata_dict),
             )
@@ -7663,7 +7688,7 @@ class MobileMembershipExtendView(APIView):
                 total_amount=total_fee,
             )
 
-        amount_paise = RazorpayService.convert_inr_to_paise(total_fee)
+        amount_paise = RazorpayService.convert_inr_to_paise(ext_net_payable)
         key_id = 'rzp_test_placeholder'
         rzp_order_id = f"order_test_{order.order_number}"
 
@@ -7696,10 +7721,12 @@ class MobileMembershipExtendView(APIView):
             'order_number': order.order_number,
             'razorpay_order_id': rzp_order_id,
             'status': order.status,
-            'amount': float(total_fee),
+            'amount': float(ext_net_payable),
             'amount_paise': amount_paise,
             'currency': order.currency,
             'razorpay_key_id': key_id,
+            'coins_redeemed': float(points_redeemed),
+            'coins_discount': float(reward_discount),
             'days': days,
             'current_end_date': str(active_m.end_date) if active_m.end_date else None,
             'detail': f"Extension order for {days} days created. Complete payment to extend your validity.",
@@ -7812,12 +7839,61 @@ class MobileMembershipReactivationView(APIView):
                              'code': 'REACTIVATION_NOT_PERMITTED'}, status=status.HTTP_403_FORBIDDEN)
 
         branch = membership.home_branch
+
+        # Promo coupon (reactivation supports coupons) + reward coins, on the payable total.
+        from rest_framework.exceptions import ValidationError as _DRFValErr
+        from .services_discounts import DiscountCouponEngineService as _ENG
+        react_coupon_code = (request.data.get('coupon_code') or '').strip()
+        react_coupon_discount = Decimal('0.00')
+        if react_coupon_code:
+            _cv = _ENG.validate_coupon(
+                code_str=react_coupon_code,
+                user_profile=profile,
+                order_subtotal=total_fee,
+                branch=branch,
+                package=getattr(membership, 'package', None),
+                db_alias=alias,
+                order_type='REACTIVATION',
+            )
+            if not _cv.get('is_valid'):
+                return Response({
+                    'detail': _cv.get('reason') or 'Invalid promo code.',
+                    'reason_code': _cv.get('reason_code'),
+                }, status=status.HTTP_400_BAD_REQUEST)
+            try:
+                react_coupon_discount = Decimal(str(_cv.get('discount_amount') or '0')).quantize(Decimal('0.01'))
+            except Exception:
+                react_coupon_discount = Decimal('0.00')
+        after_coupon = max(Decimal('0.00'), total_fee - react_coupon_discount)
+
+        points_to_redeem = request.data.get('points_to_redeem') or request.data.get('points')
+        points_redeemed = Decimal('0.00')
+        reward_discount = Decimal('0.00')
+        if points_to_redeem:
+            try:
+                points_redeemed, reward_discount, _ = _evaluate_reward_points_redemption(
+                    points_to_redeem=points_to_redeem,
+                    net_before_points=after_coupon,
+                    profile=profile,
+                    org=membership.organization,
+                    db_alias=alias,
+                )
+            except _DRFValErr as ve:
+                err_detail = ve.detail if isinstance(ve.detail, dict) else {'detail': str(ve)}
+                return Response(err_detail, status=status.HTTP_400_BAD_REQUEST)
+            except Exception as e:
+                return Response({'detail': f"Coin redemption error: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
+        react_net_payable = max(Decimal('0.00'), after_coupon - reward_discount)
+
         metadata_dict = {
             'action_type': 'MEMBERSHIP_REACTIVATION',
             'membership_id': str(membership.id),
             'period_days': period,
             'days': req_days,
             'reason': (request.data.get('reason') or 'Self-service post-expiry reactivation').strip(),
+            'coupon_code': react_coupon_code if react_coupon_code else None,
+            'points_redeemed': str(points_redeemed) if points_redeemed > Decimal('0.00') else None,
+            'reward_discount': str(reward_discount) if reward_discount > Decimal('0.00') else None,
         }
 
         with transaction.atomic(using=alias):
@@ -7830,9 +7906,10 @@ class MobileMembershipReactivationView(APIView):
                 source='MOBILE_APP',
                 status='PENDING_PAYMENT',
                 subtotal=base_fee,
-                discount_amount=Decimal('0.00'),
+                discount_amount=react_coupon_discount,
+                reward_amount=reward_discount,
                 tax_amount=tax_amount,
-                total_amount=total_fee,
+                total_amount=react_net_payable,
                 currency='INR',
                 notes=json.dumps(metadata_dict),
             )
@@ -7847,7 +7924,7 @@ class MobileMembershipReactivationView(APIView):
                 total_amount=total_fee,
             )
 
-        amount_paise = RazorpayService.convert_inr_to_paise(total_fee)
+        amount_paise = RazorpayService.convert_inr_to_paise(react_net_payable)
         key_id = 'rzp_test_placeholder'
         rzp_order_id = f"order_test_{order.order_number}"
         if RazorpayService.is_configured(db_alias=alias) and amount_paise > 0:
@@ -7879,10 +7956,16 @@ class MobileMembershipReactivationView(APIView):
             'order_number': order.order_number,
             'razorpay_order_id': rzp_order_id,
             'status': order.status,
-            'amount': float(total_fee),
+            'amount': float(react_net_payable),
             'amount_paise': amount_paise,
             'currency': order.currency,
             'razorpay_key_id': key_id,
+            'coupon_applied': bool(react_coupon_discount > 0),
+            'coupon_code': react_coupon_code if react_coupon_discount > 0 else '',
+            'coupon_discount': float(react_coupon_discount),
+            'coins_redeemed': float(points_redeemed),
+            'coins_discount': float(reward_discount),
+            'original_amount': float(total_fee),
             'period_days': period,
             'days': period,
             'reactivation_fee': float(calc.get('base_fee') or 0),
@@ -8045,6 +8128,28 @@ class MobileMembershipFreezeView(APIView):
             }, status=status.HTTP_200_OK)
 
         branch = active_m.home_branch
+
+        # Reward coins (app wallet) on the payable total; deducted only once PAID.
+        from rest_framework.exceptions import ValidationError as _DRFValErr
+        points_to_redeem = request.data.get('points_to_redeem') or request.data.get('points')
+        points_redeemed = Decimal('0.00')
+        reward_discount = Decimal('0.00')
+        if points_to_redeem:
+            try:
+                points_redeemed, reward_discount, _ = _evaluate_reward_points_redemption(
+                    points_to_redeem=points_to_redeem,
+                    net_before_points=total_freeze_fee,
+                    profile=profile,
+                    org=active_m.organization,
+                    db_alias=alias,
+                )
+            except _DRFValErr as ve:
+                err_detail = ve.detail if isinstance(ve.detail, dict) else {'detail': str(ve)}
+                return Response(err_detail, status=status.HTTP_400_BAD_REQUEST)
+            except Exception as e:
+                return Response({'detail': f"Coin redemption error: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
+        frz_net_payable = max(Decimal('0.00'), total_freeze_fee - reward_discount)
+
         metadata_dict = {
             'action_type': 'FREEZE',
             'membership_id': str(active_m.id),
@@ -8052,6 +8157,8 @@ class MobileMembershipFreezeView(APIView):
             'freeze_until': str(until_d),
             'days': freeze_days,
             'reason': reason,
+            'points_redeemed': str(points_redeemed) if points_redeemed > Decimal('0.00') else None,
+            'reward_discount': str(reward_discount) if reward_discount > Decimal('0.00') else None,
         }
 
         with transaction.atomic(using=alias):
@@ -8065,8 +8172,9 @@ class MobileMembershipFreezeView(APIView):
                 status='PENDING_PAYMENT',
                 subtotal=base_freeze_fee,
                 discount_amount=Decimal('0.00'),
+                reward_amount=reward_discount,
                 tax_amount=tax_amt,
-                total_amount=total_freeze_fee,
+                total_amount=frz_net_payable,
                 currency='INR',
                 notes=json.dumps(metadata_dict),
             )
@@ -8081,7 +8189,7 @@ class MobileMembershipFreezeView(APIView):
                 total_amount=total_freeze_fee,
             )
 
-        amount_paise = RazorpayService.convert_inr_to_paise(total_freeze_fee)
+        amount_paise = RazorpayService.convert_inr_to_paise(frz_net_payable)
         key_id = 'rzp_test_placeholder'
         rzp_order_id = f"order_test_{order.order_number}"
 
@@ -8114,7 +8222,9 @@ class MobileMembershipFreezeView(APIView):
             'order_number': order.order_number,
             'razorpay_order_id': rzp_order_id,
             'status': order.status,
-            'amount': float(total_freeze_fee),
+            'amount': float(frz_net_payable),
+            'coins_redeemed': float(points_redeemed),
+            'coins_discount': float(reward_discount),
             'amount_paise': amount_paise,
             'currency': order.currency,
             'razorpay_key_id': key_id,
@@ -8398,11 +8508,34 @@ class MobilePassportTopupView(APIView):
         from .models_commerce import Order, OrderItem
         from .services_razorpay import RazorpayService
 
+        # Reward coins (app wallet) on the payable total; deducted only once PAID.
+        from rest_framework.exceptions import ValidationError as _DRFValErr
+        points_to_redeem = request.data.get('points_to_redeem') or request.data.get('points')
+        points_redeemed = Decimal('0.00')
+        reward_discount = Decimal('0.00')
+        if points_to_redeem:
+            try:
+                points_redeemed, reward_discount, _ = _evaluate_reward_points_redemption(
+                    points_to_redeem=points_to_redeem,
+                    net_before_points=total_price,
+                    profile=profile,
+                    org=getattr(active_mem, 'organization', None),
+                    db_alias=alias,
+                )
+            except _DRFValErr as ve:
+                err_detail = ve.detail if isinstance(ve.detail, dict) else {'detail': str(ve)}
+                return Response(err_detail, status=status.HTTP_400_BAD_REQUEST)
+            except Exception as e:
+                return Response({'detail': f"Coin redemption error: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
+        psp_net_payable = max(Decimal('0.00'), total_price - reward_discount)
+
         metadata_dict = {
             'action_type': 'PASSPORT',
             'membership_id': str(active_mem.id),
             'quantity': quantity,
             'unit_price': str(unit_price),
+            'points_redeemed': str(points_redeemed) if points_redeemed > Decimal('0.00') else None,
+            'reward_discount': str(reward_discount) if reward_discount > Decimal('0.00') else None,
         }
         with transaction.atomic(using=alias):
             order_num = f"PSP-{uuid.uuid4().hex[:8].upper()}"
@@ -8415,8 +8548,9 @@ class MobilePassportTopupView(APIView):
                 status='PENDING_PAYMENT',
                 subtotal=total_price,
                 discount_amount=Decimal('0.00'),
+                reward_amount=reward_discount,
                 tax_amount=Decimal('0.00'),
-                total_amount=total_price,
+                total_amount=psp_net_payable,
                 currency='INR',
                 notes=json.dumps(metadata_dict),
             )
@@ -8430,7 +8564,7 @@ class MobilePassportTopupView(APIView):
                 total_amount=total_price,
             )
 
-        amount_paise = RazorpayService.convert_inr_to_paise(total_price)
+        amount_paise = RazorpayService.convert_inr_to_paise(psp_net_payable)
         key_id = 'rzp_test_placeholder'
         rzp_order_id = f"order_test_{order.order_number}"
         if RazorpayService.is_configured(db_alias=alias) and amount_paise > 0:
@@ -8456,9 +8590,11 @@ class MobilePassportTopupView(APIView):
             'order_number': order.order_number,
             'razorpay_order_id': rzp_order_id,
             'razorpay_key_id': key_id,
-            'amount': float(total_price),
+            'amount': float(psp_net_payable),
             'amount_paise': amount_paise,
             'currency': order.currency,
+            'coins_redeemed': float(points_redeemed),
+            'coins_discount': float(reward_discount),
             'quantity': quantity,
             'unit_price': float(unit_price),
             'requires_payment': True,

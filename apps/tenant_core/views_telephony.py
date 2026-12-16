@@ -811,6 +811,39 @@ class ClickToCallView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
+            # Shared-pool call handling: when a non-owner calls a lead, the app sends either
+            # claim=true (TAKE the lead over) or on_behalf=true (call for the current owner, keep
+            # it theirs). Both are logged; managers may also pass claim=true to reassign directly.
+            _alias = get_tenant_db_alias() or 'default'
+            claim_lead = str(request.data.get('claim') or '').lower() in ('1', 'true', 'yes')
+            on_behalf = str(request.data.get('on_behalf') or '').lower() in ('1', 'true', 'yes')
+            prior_owner = lead.assigned_sales_user if lead else None
+            prior_owner_name = (f"{prior_owner.first_name} {prior_owner.last_name}".strip() if prior_owner else '')
+            call_metadata = {}
+            if lead and claim_lead and (not prior_owner or str(prior_owner.id) != str(user.id)):
+                try:
+                    from .services_lead_assignment import LeadAssignmentExecutionService
+                    LeadAssignmentExecutionService.execute_assignment(
+                        lead=lead,
+                        assigned_to_user=user,
+                        assignment_source='MANUAL',
+                        assignment_strategy='CALL_PICKUP',
+                        reason=(f"Picked up on call (transferred from {prior_owner_name})" if prior_owner else "Picked up unassigned lead on call"),
+                        actor_user=user,
+                        db_alias=_alias,
+                    )
+                    try:
+                        lead.refresh_from_db()
+                    except Exception:
+                        pass
+                    call_metadata['lead_transferred_from'] = str(prior_owner.id) if prior_owner else None
+                    call_metadata['lead_transferred_from_name'] = prior_owner_name
+                except Exception as _claim_err:
+                    logger.warning("Call-pickup transfer failed for lead %s: %s", getattr(lead, 'id', None), _claim_err)
+            elif lead and on_behalf and prior_owner and str(prior_owner.id) != str(user.id):
+                call_metadata['on_behalf_of'] = str(prior_owner.id)
+                call_metadata['on_behalf_of_name'] = prior_owner_name
+
             # 3. Create CallSession record
             session = CallSession.objects.create(
                 organization=target_org,
@@ -824,7 +857,26 @@ class ClickToCallView(APIView):
                 user_phone_number=target_phone,
                 agent_phone_number=presence.sip_username,
                 started_at=timezone.now(),
+                metadata=call_metadata or {},
             )
+
+            # Notify the original owner when a teammate called on their behalf (lead stays theirs).
+            if call_metadata.get('on_behalf_of') and prior_owner and lead:
+                try:
+                    from .services_crm import send_in_app_notification
+                    send_in_app_notification(
+                        organization=target_org,
+                        user=prior_owner,
+                        notification_type='LEAD_ASSIGNED',
+                        title='Your lead was called by a teammate',
+                        message=f"{lead.first_name} {lead.last_name or ''}".strip() + f" was called by {user.first_name} {user.last_name or ''}".strip() + " on your behalf. The lead is still assigned to you.",
+                        data={'lead_id': str(lead.id), 'on_behalf': True, 'by_user_id': str(user.id)},
+                        deep_link=f"/crm/leads?lead_id={lead.id}",
+                        idempotency_key=f"call_on_behalf:{session.id}",
+                        db_alias=_alias,
+                    )
+                except Exception as _nb_err:
+                    logger.warning("On-behalf call notification failed: %s", _nb_err)
 
             vobiz_cfg = TelephonyConfigService.get_vobiz_config()
             host = _get_webhook_host(request)
@@ -874,6 +926,8 @@ class ClickToCallView(APIView):
                 'message': 'Dialing customer via Vobiz WebPhone.',
                 'agent_sip': agent_sip_uri,
                 'masked_phone': display_phone,
+                'lead_transferred': bool(call_metadata.get('lead_transferred_from') is not None or call_metadata.get('lead_transferred_from_name')),
+                'called_on_behalf_of': call_metadata.get('on_behalf_of_name') or None,
             }, status=status.HTTP_200_OK)
 
 

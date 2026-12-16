@@ -644,28 +644,9 @@ class LeadViewSet(viewsets.ModelViewSet):
         if org:
             qs = qs.filter(organization=org)
 
-        # Enforce server-side branch scope
-        # --- FIX: INCLUDE ORGANIZATION-WIDE LEADS IN BRANCH SCOPE START ---
-        # WHY: Leads with branch=None belong to the organization and must reflect across all branches.
-        # FIXES: Branch-scoped users can see organization-wide leads alongside their branch leads.
-        # IMPACT: Meta leads mapped to "All branches" reflect across all branches in CRM.
-        # OLD:
-        # permitted_branches = get_user_effective_branch_ids(self.request.user, alias)
-        # if permitted_branches is not None:
-        #     qs = qs.filter(Q(branch_id__in=permitted_branches) | Q(assigned_sales_user=self.request.user))
-        permitted_branches = get_user_effective_branch_ids(self.request.user, alias)
-        if permitted_branches is not None:
-            qs = qs.filter(Q(branch_id__in=permitted_branches) | Q(assigned_sales_user=self.request.user) | Q(branch_id__isnull=True))
-        # --- FIX: INCLUDE ORGANIZATION-WIDE LEADS IN BRANCH SCOPE END ---
-
-        # Enforce role-based lead visibility:
-        # Supervisors (Org Admins, Super Admins, Branch Managers, Sales Managers, or Reporting Managers) can view branch/org leads.
-        # Staff/Sales/HR reps without supervisor roles can ONLY view leads assigned to them.
+        # Role + shared-pool computation (used by both branch scope and visibility below).
         from apps.tenant_core.security_utils import get_user_role_codes
         user_roles = get_user_role_codes(self.request)
-        # Full branch-lead visibility: SUPERVISORS ONLY. Sales reps and trainers see ONLY the leads
-        # assigned to them (round-robin or manual) — reverted from the "shared team coverage" change
-        # (commit 6fd3df0) so each rep/trainer works only their own leads again.
         FULL_LEAD_VISIBILITY_ROLES = (
             'ORG_ADMIN', 'SUPER_ADMIN', 'TENANT_ADMIN', 'BRANCH_MANAGER', 'SALES_MANAGER',
         )
@@ -681,13 +662,35 @@ class LeadViewSet(viewsets.ModelViewSet):
             except Exception:
                 pass
 
-        if not is_lead_supervisor:
+        # Shared lead pool (user directive): every ACTIVE rep sees ALL org leads, so a lead is never
+        # left unseen when its assigned rep is slow. Ownership still governs who ACTS on it — a
+        # non-owner calling is prompted to transfer or call on the owner's behalf (handled at call
+        # time). Toggle with settings.CRM_SHARED_LEAD_POOL (default on). Supervisors unchanged.
+        from django.conf import settings as _dj_settings
+        shared_lead_pool = getattr(_dj_settings, 'CRM_SHARED_LEAD_POOL', True)
+        shared_pool_viewer = bool(shared_lead_pool) and not is_lead_supervisor
+
+        # Server-side branch scope (org-wide leads with branch=None always included). Shared-pool reps
+        # are NOT branch-narrowed here so they see every org lead; an explicit branch_id filter (below)
+        # still works for everyone.
+        permitted_branches = get_user_effective_branch_ids(self.request.user, alias)
+        if permitted_branches is not None and not shared_pool_viewer:
+            qs = qs.filter(Q(branch_id__in=permitted_branches) | Q(assigned_sales_user=self.request.user) | Q(branch_id__isnull=True))
+
+        # Role-based lead visibility: supervisors (always) and active reps (when the shared pool is on)
+        # see all org leads; otherwise a rep sees only their own assigned/trainer leads.
+        if not is_lead_supervisor and not shared_pool_viewer:
             unassigned_filter = self.request.query_params.get('unassigned')
             is_unassigned_query = unassigned_filter and str(unassigned_filter).lower() in ('true', '1')
             if is_unassigned_query:
                 qs = qs.filter(assigned_sales_user__isnull=True)
             else:
                 qs = qs.filter(Q(assigned_sales_user=self.request.user) | Q(assigned_trainer_user=self.request.user))
+        elif shared_pool_viewer:
+            # Shared-pool reps still get the optional "unassigned only" filter when they ask for it.
+            unassigned_filter = self.request.query_params.get('unassigned')
+            if unassigned_filter and str(unassigned_filter).lower() in ('true', '1'):
+                qs = qs.filter(assigned_sales_user__isnull=True)
 
         status_val = self.request.query_params.get('current_status')
         if status_val and status_val not in ('all', 'ALL'):

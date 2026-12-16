@@ -606,6 +606,67 @@ class CRMLeadService:
                             db_alias=alias,
                         )
 
+                # Safety net: a repeat enquiry must NEVER remain on an inactive or empty owner.
+                # The branches above skip reassignment for converted members and can leave a lead
+                # with a deactivated rep when no rep is resolved or the lead has no branch. Here we
+                # guarantee that any re-enquiry whose owner is inactive/absent is handed to an
+                # active rep (preferring the lead's branch, then the whole team).
+                try:
+                    existing_lead.refresh_from_db(using=alias, fields=['assigned_sales_user'])
+                except Exception:
+                    pass
+                _net_owner = existing_lead.assigned_sales_user
+                _net_owner_inactive = (
+                    _net_owner is None
+                    or getattr(_net_owner, 'status', 'ACTIVE') != 'ACTIVE'
+                    or not getattr(_net_owner, 'is_login_allowed', True)
+                    or ('.deact' in (getattr(_net_owner, 'email', '') or ''))
+                )
+                if _net_owner_inactive:
+                    try:
+                        from .services_lead_assignment import (
+                            LeadAutoAssignmentService as _NetAAS,
+                            LeadAssignmentExecutionService as _NetAES,
+                        )
+                        _net_branch = existing_lead.branch or branch
+                        _net_resolved, _net_strat = None, ''
+                        _net_candidates = [_net_branch, None] if _net_branch is not None else [None]
+                        for _net_br in _net_candidates:
+                            try:
+                                _net_resolved, _net_strat, _ = _NetAAS.resolve_assignee(
+                                    organization=organization,
+                                    branch=_net_br,
+                                    db_alias=alias,
+                                    exclude_user_ids=[str(_net_owner.id)] if _net_owner else None,
+                                )
+                            except ValidationError:
+                                _net_resolved = None
+                            if _net_resolved:
+                                break
+                        if _net_resolved and (not _net_owner or str(_net_resolved.id) != str(_net_owner.id)):
+                            _NetAES.execute_assignment(
+                                lead=existing_lead,
+                                assigned_to_user=_net_resolved,
+                                assignment_source='AUTO',
+                                assignment_strategy=(_net_strat or 'ROUND_ROBIN'),
+                                reason='Repeat enquiry: previous owner inactive/absent - reassigned to an active rep',
+                                actor_user=actor_user,
+                                db_alias=alias,
+                            )
+                            send_in_app_notification(
+                                organization=organization,
+                                user=_net_resolved,
+                                notification_type='LEAD_ASSIGNED',
+                                title='Lead Assigned (Repeat Enquiry)',
+                                message=f"{existing_lead.first_name} {existing_lead.last_name} re-enquired via {source_label} and was assigned to you.",
+                                data={'lead_id': str(existing_lead.id), 'source': source_label, 'is_repeat_inquiry': True},
+                                deep_link=f"/crm/leads?lead_id={existing_lead.id}",
+                                idempotency_key=f"repeat_reassign_active:{existing_lead.id}:{int(now_ts.timestamp())}",
+                                db_alias=alias,
+                            )
+                    except Exception as _net_err:
+                        logger.warning("Repeat-enquiry active-owner safety net failed for lead %s: %s", existing_lead.id, _net_err)
+
                 if billing_name or gst_number or pan_number:
                     cp, created_cp = LeadCommercialProfile.objects.using(alias).get_or_create(
                         lead=existing_lead,

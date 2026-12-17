@@ -1081,3 +1081,42 @@ class CRMPhase4TrialManagementTests(TestCase):
         }
         resp = self.client.post('/api/v1/tenant/trial-bookings/', payload, **self.auth_headers(self.token_readonly, self.branch_a1))
         self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_41_trial_booking_exposes_booked_by_name(self):
+        """41. TrialBooking list/detail exposes booked_by_name from created_by_user and supports search."""
+        self.user_admin.first_name = 'Priya'
+        self.user_admin.last_name = 'Sharma'
+        self.user_admin.save(using='tenant_test', update_fields=['first_name', 'last_name'])
+
+        trial_staff = self._create_trial(
+            branch=self.branch_a1,
+            lead=self.lead_a1,
+            occurrence=self.occurrence_a1,
+            status='BOOKED',
+            created_by_user=self.user_admin,
+        )
+        trial_self = self._create_trial(
+            branch=self.branch_a1,
+            lead=self.lead_a2,
+            occurrence=self.occurrence_a1,
+            status='BOOKED',
+            created_by_user=None,
+        )
+
+        resp = self.client.get('/api/v1/tenant/trial-bookings/', **self.auth_headers(self.token_admin, self.branch_a1))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        results = resp.data['results'] if isinstance(resp.data, dict) and 'results' in resp.data else resp.data
+        by_id = {str(item['id']): item for item in results}
+
+        self.assertEqual(by_id[str(trial_staff.id)]['booked_by_name'], 'Priya Sharma')
+        self.assertIsNone(by_id[str(trial_self.id)]['booked_by_name'])
+
+        search_resp = self.client.get(
+            '/api/v1/tenant/trial-bookings/?search=Priya',
+            **self.auth_headers(self.token_admin, self.branch_a1),
+        )
+        self.assertEqual(search_resp.status_code, status.HTTP_200_OK)
+        search_results = search_resp.data['results'] if isinstance(search_resp.data, dict) and 'results' in search_resp.data else search_resp.data
+        search_ids = {str(item['id']) for item in search_results}
+        self.assertIn(str(trial_staff.id), search_ids)
+        self.assertNotIn(str(trial_self.id), search_ids)

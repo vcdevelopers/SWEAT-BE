@@ -35,8 +35,17 @@ from django.db.models import Q
 from django.utils import timezone
 from django.core.validators import validate_email, URLValidator
 from django.core.exceptions import ValidationError as DjangoValidationError
+from typing import Optional
 from .models_users import TenantUser
 from .models_org import Branch, Organization
+
+
+def format_tenant_user_display(user: Optional[TenantUser], fallback: Optional[str] = None) -> Optional[str]:
+    """Return a TenantUser's full name, falling back to email or the provided fallback."""
+    if not user:
+        return fallback
+    full_name = f"{user.first_name} {user.last_name}".strip()
+    return full_name or user.email or fallback
 
 
 class LeadSourceSerializer(serializers.ModelSerializer):
@@ -866,6 +875,7 @@ class TrialBookingSerializer(serializers.ModelSerializer):
     available_actions = serializers.SerializerMethodField()
     has_followup = serializers.SerializerMethodField()
     followup_id = serializers.SerializerMethodField()
+    booked_by_name = serializers.SerializerMethodField()
 
     class Meta:
         model = TrialBooking
@@ -973,6 +983,10 @@ class TrialBookingSerializer(serializers.ModelSerializer):
 
     def get_lead_email(self, obj):
         return obj.lead.email_normalized if obj.lead else ''
+
+    def get_booked_by_name(self, obj: TrialBooking) -> Optional[str]:
+        """Return the display name of the executive who booked this trial, if any."""
+        return format_tenant_user_display(obj.created_by_user)
 
     def get_trainer_name(self, obj):
         tp = obj.assigned_trainer_profile
@@ -1198,6 +1212,10 @@ class SalesFollowupTaskSerializer(serializers.ModelSerializer):
 
     def get_lead_email(self, obj):
         return obj.lead.email_normalized if obj.lead else ''
+
+    def get_booked_by_name(self, obj: TrialBooking) -> Optional[str]:
+        """Return the display name of the executive who booked this trial, if any."""
+        return format_tenant_user_display(obj.created_by_user)
 
     def get_lead_status(self, obj):
         return obj.lead.current_status if obj.lead else ''

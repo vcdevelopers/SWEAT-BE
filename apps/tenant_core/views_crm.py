@@ -3017,6 +3017,8 @@ class TrialBookingViewSet(viewsets.ModelViewSet):
         'trial_type',
         'notes',
         'branch__name',
+        'created_by_user__first_name',
+        'created_by_user__last_name',
     ]
     ordering_fields = ['scheduled_start', 'created_at', 'status', 'confirmation_status']
     ordering = ['-scheduled_start', '-created_at']
@@ -3027,6 +3029,7 @@ class TrialBookingViewSet(viewsets.ModelViewSet):
         qs = TrialBooking.objects.using(alias).select_related(
             'lead',
             'branch',
+            'created_by_user',
             'assigned_trainer_profile',
             'assigned_trainer_profile__employee_profile',
             'assigned_trainer_profile__employee_profile__user_profile',

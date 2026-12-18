@@ -95,6 +95,13 @@ def _primary_entitlements(entitlements):
     return [v for k, v in by_type.items() if k not in PASSPORT and k not in CREDIT]
 
 
+def _should_hide_expired_credit_pack(effective_status, allocated_sessions, end_date, today):
+    if effective_status != 'EXPIRED':
+        return False
+    days_since_expiry = (today - end_date).days if end_date else None
+    return allocated_sessions > 144 or (days_since_expiry is not None and days_since_expiry > 90)
+
+
 def _int_if_whole(v):
     v = round(float(v or 0), 2)
     return int(v) if v == int(v) else v
@@ -4067,6 +4074,9 @@ class MobileMyCreditsView(APIView):
                 effective_status = 'EXPIRED'
             elif m.status == 'ACTIVE' and m.start_date and m.start_date > today:
                 effective_status = 'UPCOMING'
+
+            if _should_hide_expired_credit_pack(effective_status, allocated, m.end_date, today):
+                continue
 
             if effective_status in ('ACTIVE', 'FROZEN') and not is_unlimited:
                 total_remaining_credits = round(total_remaining_credits + remaining, 2)

@@ -99,24 +99,46 @@ def trialed_program_ids(alias, *, user_profile=None, lead=None, email=None, phon
 
 
 def member_program_ids(alias, user_profile) -> set:
-    """Programs the person currently holds a membership for (ACTIVE/PENDING/FROZEN, not ended).
-    A free trial is offered per program, so these programs are not trial-eligible."""
+    """Programs where this person has ever held a package, regardless of membership status."""
     if user_profile is None:
         return set()
     from django.utils import timezone as _tz
-    from .models_memberships import Membership
+    from .models_memberships import Membership, MembershipPackageHistory
+
+    today = _tz.localdate()
     mems = list(
         Membership.objects.using(alias)
-        .filter(user_profile=user_profile, status__in=['ACTIVE', 'PENDING', 'FROZEN'], end_date__gte=_tz.localdate())
-        .values_list('id', 'program_id', 'program__organization_id')
+        .filter(user_profile=user_profile)
+        .values_list('id', 'program_id', 'package__program_id', 'program__organization_id', 'status', 'end_date')
     )
-    pids = {pid for _, pid, _ in mems if pid}
+    pids = {
+        pid
+        for _, membership_program_id, package_program_id, _, _, _ in mems
+        for pid in (membership_program_id, package_program_id)
+        if pid
+    }
+    pids.update(
+        pid
+        for previous_program_id, next_program_id in (
+            MembershipPackageHistory.objects.using(alias)
+            .filter(membership__user_profile=user_profile)
+            .values_list('from_package__program_id', 'to_package__program_id')
+        )
+        for pid in (previous_program_id, next_program_id)
+        if pid
+    )
+
     # Elite / universal credit packs (CREDIT_WALLET) cover every program, so no free trial anywhere.
-    if mems:
+    current_mems = [
+        membership_id
+        for membership_id, _, _, _, status, end_date in mems
+        if status in ['ACTIVE', 'PENDING', 'FROZEN'] and end_date >= today
+    ]
+    if current_mems:
         from .models_memberships import MembershipEntitlement
         elite_orgs = set(
             MembershipEntitlement.objects.using(alias)
-            .filter(membership_id__in=[m for m, _, _ in mems], status='ACTIVE', entitlement_type='CREDIT_WALLET')
+            .filter(membership_id__in=current_mems, status='ACTIVE', entitlement_type='CREDIT_WALLET')
             .values_list('membership__program__organization_id', flat=True)
         )
         for org_id in elite_orgs:

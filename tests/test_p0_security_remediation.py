@@ -39,8 +39,10 @@ from apps.tenant_core.models_rbac import Role, RoleAssignment
 from apps.tenant_core.models_catalog import Program, Package, PackageVersion, PackagePrice
 from apps.tenant_core.models_classes import ClassCategory, ClassTemplate, ClassOccurrence
 from apps.tenant_core.models_crm import Lead, LeadSource, TrialBooking
+from apps.tenant_core.models_memberships import Membership
 from apps.tenant_core.views_mobile import (
     MobileClaimFreeTrialView,
+    MobileMeView,
     MobileRegisterView,
     _resolve_mobile_tenant_and_db,
 )
@@ -319,6 +321,67 @@ class P0SecurityRemediationTestCase(TestCase):
         self.assertTrue(
             self.occurrence.bookings.using(DB).filter(user_profile=self.existing_member_profile).exists()
         )
+
+    def test_expired_package_blocks_same_program_trial_in_profile_and_booking(self):
+        """A past package remains ineligible for a trial in its program."""
+        today = timezone.localdate()
+        package = Package.objects.using(DB).create(
+            organization=self.org,
+            program=self.program,
+            name="Reformer 5 Pack",
+            code=f"REF-{uuid.uuid4().hex[:6]}",
+            status="ACTIVE",
+        )
+        package_version = PackageVersion.objects.using(DB).create(
+            package=package,
+            version_number=1,
+            name_snapshot="Reformer 5 Pack",
+            duration_value=30,
+            duration_unit="DAY",
+            validity_days=30,
+            total_days=30,
+            effective_from=timezone.now() - timedelta(days=60),
+            status="ACTIVE",
+            show_on_app=True,
+            perks_config={},
+            created_by_user=self.existing_member,
+        )
+        Membership.objects.using(DB).create(
+            user_profile=self.existing_member_profile,
+            program=self.program,
+            package=package,
+            package_version=package_version,
+            purchase_branch=self.branch,
+            home_branch=self.branch,
+            membership_number=f"MEM-{uuid.uuid4().hex[:8]}",
+            start_date=today - timedelta(days=60),
+            end_date=today - timedelta(days=30),
+            status="EXPIRED",
+        )
+
+        me_request = self.factory.get(
+            "/api/v1/mobile/auth/me/",
+            HTTP_X_TENANT_SLUG=self.tenant_a.slug,
+        )
+        force_authenticate(me_request, user=self.existing_member)
+        me_response = MobileMeView.as_view()(me_request)
+
+        self.assertEqual(me_response.status_code, status.HTTP_200_OK)
+        trial = next(item for item in me_response.data["trial_programs"] if item["program_id"] == str(self.program.id))
+        self.assertFalse(trial["trial_available"])
+        self.assertEqual(trial["reason"], "ALREADY_MEMBER_OF_PROGRAM")
+
+        booking_request = self.factory.post(
+            "/api/v1/mobile/bookings/claim-free-trial/",
+            data={"occurrence_id": str(self.occurrence.id)},
+            format="json",
+            HTTP_X_TENANT_SLUG=self.tenant_a.slug,
+        )
+        force_authenticate(booking_request, user=self.existing_member)
+        booking_response = MobileClaimFreeTrialView.as_view()(booking_request)
+
+        self.assertEqual(booking_response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(booking_response.data.get("code"), "ALREADY_MEMBER_OF_PROGRAM")
 
     def test_legitimate_new_guest_trial_booking_succeeds_and_preserves_unconverted_lifecycle(self):
         """A genuine new prospect books a trial: creates LEAD user, returns guest tokens, DOES NOT set converted_user_profile."""

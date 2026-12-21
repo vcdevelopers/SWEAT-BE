@@ -4304,6 +4304,10 @@ class MemberViewSet(viewsets.ViewSet):
 
         if not target_pkg or not target_ver:
             return Response({'error': 'Target package and version are required.'}, status=status.HTTP_400_BAD_REQUEST)
+        if target_ver.is_trial or target_ver.is_trial_package or target_ver.only_for_trial:
+            return Response({
+                'error': 'Trial packages cannot replace an existing membership. Book a trial separately.',
+            }, status=status.HTTP_400_BAD_REQUEST)
 
         # Check or retrieve change policy rule
         policy_rule = MembershipChangePolicyRule.objects.using(alias).filter(

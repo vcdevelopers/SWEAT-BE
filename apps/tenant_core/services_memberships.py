@@ -51,6 +51,17 @@ class MembershipLifecycleService:
     Core business logic engine managing the complete lifecycle of memberships and entitlements.
     """
 
+    @staticmethod
+    def _reject_trial_package_upgrade(target_package_version: Optional[PackageVersion]) -> None:
+        if target_package_version and (
+            target_package_version.is_trial
+            or target_package_version.is_trial_package
+            or target_package_version.only_for_trial
+        ):
+            raise ValidationError(
+                "Trial packages cannot replace an existing membership. Book a trial separately."
+            )
+
     @classmethod
     def activate_membership_from_order(
         cls,
@@ -1129,6 +1140,7 @@ class MembershipLifecycleService:
         alias = db_alias or get_current_tenant_db_alias() or 'default'
         policy = policy_rule.membership_change_policy
         change_type = policy_rule.change_type
+        cls._reject_trial_package_upgrade(target_package_version)
 
         # Calculate remaining days snapshot
         today = timezone.now().date()
@@ -1218,6 +1230,9 @@ class MembershipLifecycleService:
             )
 
             # Provision and adjust entitlements for upgraded target package version
+            entitlement_valid_until = timezone.make_aware(
+                datetime.combine(membership.end_date, datetime.max.time())
+            )
             for ped in target_package_version.entitlement_definitions.using(alias).filter(status='ACTIVE'):
                 existing_ent = membership.entitlements.using(alias).filter(entitlement_type=ped.entitlement_type).first()
                 if existing_ent:
@@ -1233,6 +1248,8 @@ class MembershipLifecycleService:
                                 actor_user=actor_user,
                                 db_alias=alias,
                             )
+                        existing_ent.valid_until = entitlement_valid_until
+                        existing_ent.save(using=alias, update_fields=['valid_until', 'updated_at'])
                     elif policy_rule.unused_session_handling == 'RESET':
                         rem = existing_ent.remaining_units or Decimal('0.00')
                         if rem > Decimal('0.00'):
@@ -1248,7 +1265,8 @@ class MembershipLifecycleService:
                         existing_ent.allocated_units = ped.allocated_units
                         existing_ent.consumed_units = Decimal('0.00')
                         existing_ent.status = 'ACTIVE'
-                        existing_ent.save(using=alias, update_fields=['allocated_units', 'consumed_units', 'status', 'updated_at'])
+                        existing_ent.valid_until = entitlement_valid_until
+                        existing_ent.save(using=alias, update_fields=['allocated_units', 'consumed_units', 'status', 'valid_until', 'updated_at'])
                         MembershipEntitlementLedger.objects.using(alias).create(
                             membership_entitlement=existing_ent,
                             transaction_type='ALLOCATION',
@@ -1334,6 +1352,7 @@ class MembershipLifecycleService:
         - Restores/maintains ACTIVE status
         """
         alias = db_alias or get_current_tenant_db_alias() or 'default'
+        cls._reject_trial_package_upgrade(target_package_version)
 
         from_pkg = membership.package
         from_pkg_v = membership.package_version
@@ -1429,6 +1448,8 @@ class MembershipLifecycleService:
                         actor_user=actor_user,
                         db_alias=alias,
                     )
+                existing_ent.valid_until = valid_until_dt
+                existing_ent.save(using=alias, update_fields=['valid_until', 'updated_at'])
             else:
                 new_ent = MembershipEntitlement.objects.using(alias).create(
                     membership=membership,

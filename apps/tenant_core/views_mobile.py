@@ -7233,6 +7233,10 @@ class MobileMembershipUpgradeView(APIView):
 
         if not target_ver:
             return Response({'detail': 'Target package version not found.'}, status=status.HTTP_400_BAD_REQUEST)
+        if target_ver.is_trial or target_ver.is_trial_package or target_ver.only_for_trial:
+            return Response({
+                'detail': 'Trial packages cannot replace an existing membership. Book a trial separately.',
+            }, status=status.HTTP_400_BAD_REQUEST)
 
         target_branch = None
         if target_branch_id:

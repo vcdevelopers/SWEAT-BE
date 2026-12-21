@@ -876,6 +876,14 @@ class TrialBookingSerializer(serializers.ModelSerializer):
     has_followup = serializers.SerializerMethodField()
     followup_id = serializers.SerializerMethodField()
     booked_by_name = serializers.SerializerMethodField()
+    booking_through = serializers.SerializerMethodField()
+    attendance_status = serializers.SerializerMethodField()
+    conversion_status = serializers.SerializerMethodField()
+    converted_package_name = serializers.SerializerMethodField()
+    converted_sessions = serializers.SerializerMethodField()
+    converted_amount_paid = serializers.SerializerMethodField()
+    converted_package_display = serializers.SerializerMethodField()
+    payment_mode = serializers.SerializerMethodField()
 
     class Meta:
         model = TrialBooking
@@ -987,6 +995,41 @@ class TrialBookingSerializer(serializers.ModelSerializer):
     def get_booked_by_name(self, obj: TrialBooking) -> Optional[str]:
         """Return the display name of the executive who booked this trial, if any."""
         return format_tenant_user_display(obj.created_by_user)
+
+    def _get_enrichment(self, obj: TrialBooking) -> dict:
+        enrichment_map = self.context.get('trial_enrichment_map')
+        if enrichment_map is not None and str(obj.id) in enrichment_map:
+            return enrichment_map[str(obj.id)]
+        if hasattr(obj, '_cached_enrichment'):
+            return obj._cached_enrichment
+        alias = getattr(getattr(obj, '_state', None), 'db', None) or 'default'
+        from .services_crm_trials_enrichment import build_trial_enrichment_map
+        obj._cached_enrichment = build_trial_enrichment_map([obj], alias).get(str(obj.id), {})
+        return obj._cached_enrichment
+
+    def get_booking_through(self, obj: TrialBooking) -> str:
+        return self._get_enrichment(obj).get('booking_through', 'System')
+
+    def get_attendance_status(self, obj: TrialBooking) -> Optional[str]:
+        return self._get_enrichment(obj).get('attendance_status')
+
+    def get_conversion_status(self, obj: TrialBooking) -> Optional[str]:
+        return self._get_enrichment(obj).get('conversion_status')
+
+    def get_converted_package_name(self, obj: TrialBooking) -> Optional[str]:
+        return self._get_enrichment(obj).get('converted_package_name')
+
+    def get_converted_sessions(self, obj: TrialBooking) -> Optional[str]:
+        return self._get_enrichment(obj).get('converted_sessions')
+
+    def get_converted_amount_paid(self, obj: TrialBooking) -> Optional[str]:
+        return self._get_enrichment(obj).get('converted_amount_paid')
+
+    def get_converted_package_display(self, obj: TrialBooking) -> Optional[str]:
+        return self._get_enrichment(obj).get('converted_package_display')
+
+    def get_payment_mode(self, obj: TrialBooking) -> Optional[str]:
+        return self._get_enrichment(obj).get('payment_mode')
 
     def get_trainer_name(self, obj):
         tp = obj.assigned_trainer_profile

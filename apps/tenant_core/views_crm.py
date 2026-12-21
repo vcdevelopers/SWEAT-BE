@@ -3127,6 +3127,22 @@ class TrialBookingViewSet(viewsets.ModelViewSet):
 
         return qs
 
+    def list(self, request, *args, **kwargs):
+        alias = _get_db(request)
+        queryset = self.filter_queryset(self.get_queryset())
+        page = self.paginate_queryset(queryset)
+        items = list(page) if page is not None else list(queryset)
+
+        from .services_crm_trials_enrichment import build_trial_enrichment_map
+        enrichment_map = build_trial_enrichment_map(items, alias)
+        context = self.get_serializer_context()
+        context['trial_enrichment_map'] = enrichment_map
+
+        serializer = self.get_serializer(items, many=True, context=context)
+        if page is not None:
+            return self.get_paginated_response(serializer.data)
+        return Response(serializer.data)
+
     def create(self, request, *args, **kwargs):
         alias = _get_db(request)
         lead_id = request.data.get('lead_id') or request.data.get('lead')

@@ -1120,3 +1120,131 @@ class CRMPhase4TrialManagementTests(TestCase):
         search_ids = {str(item['id']) for item in search_results}
         self.assertIn(str(trial_staff.id), search_ids)
         self.assertNotIn(str(trial_self.id), search_ids)
+
+    def test_42_trial_booking_enrichment_columns(self):
+        """42. TrialBooking list exposes booking_through, attendance_status, conversion_status, package & amount, and payment_mode."""
+        from decimal import Decimal
+        from apps.tenant_core.models_catalog import (
+            ProgramCategory, Program, Package, PackageVersion, PackageEntitlementDefinition,
+        )
+        from apps.tenant_core.models_commerce import Order, OrderItem, PaymentTransaction
+        from apps.tenant_core.models_crm import LeadConversion, UserProfile
+
+        self.user_admin.first_name = 'Priya'
+        self.user_admin.last_name = 'Sharma'
+        self.user_admin.save(using='tenant_test', update_fields=['first_name', 'last_name'])
+
+        cat = ProgramCategory.objects.using('tenant_test').create(
+            organization=self.org_a, code='STRENGTH', name='Strength'
+        )
+        prog = Program.objects.using('tenant_test').create(
+            organization=self.org_a, category=cat, code='ESS', name='Essential Program'
+        )
+        pkg = Package.objects.using('tenant_test').create(
+            organization=self.org_a, program=prog, code='ESS_PKG', name='Essential'
+        )
+        pv = PackageVersion.objects.using('tenant_test').create(
+            package=pkg,
+            version_number=1,
+            name_snapshot='Essential',
+            duration_value=1,
+            duration_unit='MONTH',
+            total_days=30,
+            effective_from=timezone.now(),
+            status='ACTIVE',
+            created_by_user=self.user_admin,
+        )
+        PackageEntitlementDefinition.objects.using('tenant_test').create(
+            package_version=pv,
+            entitlement_type='CLASS_SESSION',
+            allocated_units=Decimal('12.00'),
+            status='ACTIVE',
+        )
+
+        uprof = UserProfile.objects.using('tenant_test').create(
+            user=self.user_admin,
+            member_number='MEM-TRIAL-01',
+        )
+        order = Order.objects.using('tenant_test').create(
+            order_number='ORD-TRIAL-01',
+            lead=self.lead_a1,
+            user_profile=uprof,
+            branch=self.branch_a1,
+            subtotal=Decimal('11999.00'),
+            total_amount=Decimal('11999.00'),
+            status='PAID',
+        )
+        OrderItem.objects.using('tenant_test').create(
+            order=order,
+            item_type='PACKAGE',
+            package=pkg,
+            package_version=pv,
+            item_name_snapshot='Essential',
+            unit_price_snapshot=Decimal('11999.00'),
+            total_amount=Decimal('11999.00'),
+        )
+        PaymentTransaction.objects.using('tenant_test').create(
+            order=order,
+            user_profile=uprof,
+            provider='CASH',
+            payment_method='CASH',
+            amount=Decimal('11999.00'),
+            status='SUCCESS',
+            paid_at=timezone.now(),
+        )
+        LeadConversion.objects.using('tenant_test').create(
+            lead=self.lead_a1,
+            user_profile=uprof,
+            order_id=order.id,
+            package_id=pkg.id,
+            package_version_id=pv.id,
+        )
+
+        trial_converted = self._create_trial(
+            branch=self.branch_a1,
+            lead=self.lead_a1,
+            occurrence=self.occurrence_a1,
+            status='ATTENDED',
+            booking_source='FRONT_DESK',
+            created_by_user=self.user_admin,
+        )
+        trial_dropped = self._create_trial(
+            branch=self.branch_a1,
+            lead=self.lead_a2,
+            occurrence=self.occurrence_a1,
+            status='NO_SHOW',
+            booking_source='MOBILE_APP',
+            created_by_user=None,
+        )
+        trial_upcoming = self._create_trial(
+            branch=self.branch_a1,
+            lead=self.lead_a2,
+            occurrence=self.occurrence_a1,
+            status='BOOKED',
+            booking_source='VOICE_AGENT',
+            created_by_user=None,
+        )
+
+        resp = self.client.get('/api/v1/tenant/trial-bookings/', **self.auth_headers(self.token_admin, self.branch_a1))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        results = resp.data['results'] if isinstance(resp.data, dict) and 'results' in resp.data else resp.data
+        by_id = {str(item['id']): item for item in results}
+
+        conv_row = by_id[str(trial_converted.id)]
+        self.assertEqual(conv_row['booking_through'], 'Priya Sharma')
+        self.assertEqual(conv_row['attendance_status'], 'ATTENDED')
+        self.assertEqual(conv_row['conversion_status'], 'CONVERTED')
+        self.assertEqual(conv_row['converted_package_display'], 'Essential 12 - 11999')
+        self.assertEqual(conv_row['payment_mode'], 'Cash')
+
+        drop_row = by_id[str(trial_dropped.id)]
+        self.assertEqual(drop_row['booking_through'], 'Self Booked (App)')
+        self.assertEqual(drop_row['attendance_status'], 'NO_SHOW')
+        self.assertEqual(drop_row['conversion_status'], 'DROPPED')
+        self.assertIsNone(drop_row['converted_package_display'])
+        self.assertIsNone(drop_row['payment_mode'])
+
+        up_row = by_id[str(trial_upcoming.id)]
+        self.assertEqual(up_row['booking_through'], 'Voice Agent')
+        self.assertIsNone(up_row['attendance_status'])
+        self.assertIsNone(up_row['conversion_status'])

@@ -743,17 +743,28 @@ class LeadViewSet(viewsets.ModelViewSet):
             my_team = self.request.query_params.get('my_team')
             if my_team and str(my_team).lower() in ('true', '1'):
                 from apps.tenant_core.models_users import TenantUser
-                team_ids = [self.request.user.id]
-                try:
-                    emp_prof = getattr(getattr(self.request.user, 'profile', None), 'employee_profile', None)
-                    if emp_prof:
-                        direct_reports = list(TenantUser.objects.using(_get_db(self.request)).filter(
-                            profile__employee_profile__reporting_manager=emp_prof
-                        ).values_list('id', flat=True))
-                        team_ids.extend(direct_reports)
-                except Exception:
-                    pass
-                qs = qs.filter(assigned_sales_user_id__in=team_ids)
+                if is_lead_supervisor:
+                    # Manager/admin: self + direct reports (reporting tree).
+                    team_ids = [self.request.user.id]
+                    try:
+                        emp_prof = getattr(getattr(self.request.user, 'profile', None), 'employee_profile', None)
+                        if emp_prof:
+                            direct_reports = list(TenantUser.objects.using(_get_db(self.request)).filter(
+                                profile__employee_profile__reporting_manager=emp_prof
+                            ).values_list('id', flat=True))
+                            team_ids.extend(direct_reports)
+                    except Exception:
+                        pass
+                    qs = qs.filter(assigned_sales_user_id__in=team_ids)
+                else:
+                    # Rep: shared team pool = leads assigned to any ACTIVE sales rep, within the rep's
+                    # own branch(es). Calling a colleague's lead still prompts transfer / on-behalf.
+                    qs = qs.filter(
+                        assigned_sales_user__status='ACTIVE',
+                        assigned_sales_user__is_login_allowed=True,
+                    ).exclude(assigned_sales_user__email__icontains='.deact')
+                    if permitted_branches is not None:
+                        qs = qs.filter(Q(branch_id__in=permitted_branches) | Q(branch_id__isnull=True))
 
         unassigned = self.request.query_params.get('unassigned')
         if unassigned and str(unassigned).lower() in ('true', '1'):

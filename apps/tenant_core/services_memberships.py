@@ -65,8 +65,9 @@ class MembershipLifecycleService:
 
         Entitlements are always created at their FULL package allocation, even when the order is only
         partially paid — the profile shows the complete package. While the source order is not fully
-        paid, the booking cap increases by PARTIAL_PAYMENT_ENTITLEMENT_CAP for each successful
-        payment; it lifts automatically once the order status becomes PAID.
+        paid, the booking cap increases by PARTIAL_PAYMENT_ENTITLEMENT_CAP (standard packs) or
+        PARTIAL_PAYMENT_CREDIT_CAP (credit/Elite packs) for each successful payment; it lifts
+        automatically once the order status becomes PAID.
         """
         alias = db_alias or get_current_tenant_db_alias() or 'default'
         with transaction.atomic(using=alias):
@@ -350,17 +351,19 @@ class MembershipLifecycleService:
         )
         if status != 'PARTIALLY_PAID':
             return None
-        # Credit-based packages spend several credits per class, so they get a separate (higher) cap.
-        if entitlement_type == 'CREDIT_WALLET':
-            return Decimal(str(getattr(_s, 'PARTIAL_PAYMENT_CREDIT_CAP', 26)))
         successful_installments = PaymentTransaction.objects.using(alias).filter(
             order_id=order_id,
             status='SUCCESS',
         ).count()
-        return (
-            Decimal(str(getattr(_s, 'PARTIAL_PAYMENT_ENTITLEMENT_CAP', 12)))
-            * Decimal(successful_installments)
+        # Both standard and credit-based packs unlock more per successful installment. Credit-based
+        # (Elite) packs spend several credits per class, so they get a separate (higher) per-installment
+        # cap. Each successful payment adds another cap's worth; the cap lifts entirely once PAID.
+        per_installment = (
+            getattr(_s, 'PARTIAL_PAYMENT_CREDIT_CAP', 26)
+            if entitlement_type == 'CREDIT_WALLET'
+            else getattr(_s, 'PARTIAL_PAYMENT_ENTITLEMENT_CAP', 12)
         )
+        return Decimal(str(per_installment)) * Decimal(successful_installments)
 
     @classmethod
     def _primary_pools(cls, membership: Membership, alias: str) -> Dict[str, Any]:

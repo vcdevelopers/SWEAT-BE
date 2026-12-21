@@ -1190,10 +1190,14 @@ class MobileMeView(APIView):
 
         # Per-program trials: "redeemed" only once every trial-enabled program has been tried
         # (so the app keeps offering a free trial while an un-tried program remains).
-        from .services_bookings import trialed_program_ids, trial_enabled_program_ids
+        from .services_bookings import trialed_program_ids, trial_enabled_program_ids, member_program_ids
         _trialed_pids = trialed_program_ids(alias, user_profile=profile, email=user.email, phone=user.phone)
         _trial_programs = trial_enabled_program_ids(alias, user.organization_id)
-        has_trial = not bool(_trial_programs - _trialed_pids)
+        # A free trial is "redeemed"/unavailable once every trial-enabled program is either already
+        # tried OR covered by a membership the person holds (an Elite/credit-wallet pack covers all
+        # programs). Without subtracting member_program_ids, an Elite member was wrongly offered a
+        # trial instead of booking a session. Mirrors MobileLoginView's can_book_any_trial.
+        has_trial = not bool(_trial_programs - _trialed_pids - member_program_ids(alias, profile))
         # Per-program trial status so the app can show which programs still have a free trial.
         from .services_bookings import trial_block_reasons
         from .models_catalog import Program as _Program

@@ -65,8 +65,8 @@ class MembershipLifecycleService:
 
         Entitlements are always created at their FULL package allocation, even when the order is only
         partially paid — the profile shows the complete package. While the source order is not fully
-        paid, a flat booking cap (PARTIAL_PAYMENT_ENTITLEMENT_CAP) is enforced at consume time (see
-        consume_entitlement); the cap lifts automatically once the order status becomes PAID.
+        paid, the booking cap increases by PARTIAL_PAYMENT_ENTITLEMENT_CAP for each successful
+        payment; it lifts automatically once the order status becomes PAID.
         """
         alias = db_alias or get_current_tenant_db_alias() or 'default'
         with transaction.atomic(using=alias):
@@ -330,8 +330,8 @@ class MembershipLifecycleService:
 
     @classmethod
     def partial_payment_cap(cls, membership: Membership, alias: str, entitlement_type: Optional[str] = None) -> Optional[Decimal]:
-        """Flat per-entitlement booking cap that applies while the membership's source order
-        is only partially paid, or None when no cap applies (order fully paid / feature off /
+        """Per-installment booking cap while the membership's source order is partially paid,
+        or None when no cap applies (order fully paid / feature off /
         no source order). The member still SEES the full package allocation; this only limits
         how much can be consumed until the balance is cleared."""
         from django.conf import settings as _s
@@ -341,6 +341,7 @@ class MembershipLifecycleService:
         if not order_id:
             return None
         from .models import Order
+        from .models_commerce import PaymentTransaction
         status = (
             Order.objects.using(alias)
             .filter(id=order_id)
@@ -352,7 +353,14 @@ class MembershipLifecycleService:
         # Credit-based packages spend several credits per class, so they get a separate (higher) cap.
         if entitlement_type == 'CREDIT_WALLET':
             return Decimal(str(getattr(_s, 'PARTIAL_PAYMENT_CREDIT_CAP', 26)))
-        return Decimal(str(getattr(_s, 'PARTIAL_PAYMENT_ENTITLEMENT_CAP', 12)))
+        successful_installments = PaymentTransaction.objects.using(alias).filter(
+            order_id=order_id,
+            status='SUCCESS',
+        ).count()
+        return (
+            Decimal(str(getattr(_s, 'PARTIAL_PAYMENT_ENTITLEMENT_CAP', 12)))
+            * Decimal(successful_installments)
+        )
 
     @classmethod
     def _primary_pools(cls, membership: Membership, alias: str) -> Dict[str, Any]:
@@ -488,8 +496,8 @@ class MembershipLifecycleService:
 
             # Partial-payment booking cap: the member SEES the full package allocation, but while
             # the source order is only partially paid they may consume at most
-            # PARTIAL_PAYMENT_ENTITLEMENT_CAP units from this pool. The cap lifts automatically once
-            # the order status becomes PAID (no uncap step needed — allocation was never reduced).
+            # PARTIAL_PAYMENT_ENTITLEMENT_CAP units per successful payment from this pool. The cap
+            # lifts automatically once the order status becomes PAID (allocation is never reduced).
             _pp_cap = cls.partial_payment_cap(membership, alias, entitlement_type=entitlement_type)
             if _pp_cap is not None and (ent.consumed_units + units) > _pp_cap:
                 raise ValidationError(

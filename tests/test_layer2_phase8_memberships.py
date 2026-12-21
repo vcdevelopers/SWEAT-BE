@@ -35,7 +35,7 @@ from apps.tenant_core.models_workforce import UserProfile
 from apps.tenant_core.models_catalog import (
     ProgramCategory, Program, Package, PackageVersion, PackagePrice, PackageEntitlementDefinition
 )
-from apps.tenant_core.models_commerce import Order, OrderItem
+from apps.tenant_core.models_commerce import Order, OrderItem, PaymentTransaction
 from apps.tenant_core.models_memberships import (
     Membership,
     MembershipContractSnapshot,
@@ -402,6 +402,69 @@ class Layer2Phase8MembershipsTestCase(APITestCase):
                 units=Decimal('1.00'),
                 db_alias='tenant_test',
             )
+
+    def test_partial_payment_cap_grows_with_successful_installments(self):
+        self.order.status = 'PARTIALLY_PAID'
+        self.order.save(using='tenant_test', update_fields=['status'])
+        self.ent_def.allocated_units = Decimal('36.00')
+        self.ent_def.save(using='tenant_test', update_fields=['allocated_units'])
+        PaymentTransaction.objects.using('tenant_test').create(
+            order=self.order,
+            amount=Decimal('1000.00'),
+            status='SUCCESS',
+        )
+        PaymentTransaction.objects.using('tenant_test').create(
+            order=self.order,
+            amount=Decimal('100.00'),
+            status='FAILED',
+        )
+
+        membership = MembershipLifecycleService.activate_membership_from_order(
+            order=self.order,
+            order_item=self.order_item,
+            start_date=date.today(),
+            db_alias='tenant_test',
+            created_by_user=self.user,
+        )
+        MembershipLifecycleService.consume_entitlement(
+            membership=membership,
+            entitlement_type='CLASS_SESSIONS',
+            units=Decimal('12.00'),
+            db_alias='tenant_test',
+        )
+        with self.assertRaisesRegex(ValidationError, 'up to 12'):
+            MembershipLifecycleService.consume_entitlement(
+                membership=membership,
+                entitlement_type='CLASS_SESSIONS',
+                db_alias='tenant_test',
+            )
+
+        PaymentTransaction.objects.using('tenant_test').create(
+            order=self.order,
+            amount=Decimal('1000.00'),
+            status='SUCCESS',
+        )
+        MembershipLifecycleService.consume_entitlement(
+            membership=membership,
+            entitlement_type='CLASS_SESSIONS',
+            units=Decimal('12.00'),
+            db_alias='tenant_test',
+        )
+        with self.assertRaisesRegex(ValidationError, 'up to 24'):
+            MembershipLifecycleService.consume_entitlement(
+                membership=membership,
+                entitlement_type='CLASS_SESSIONS',
+                db_alias='tenant_test',
+            )
+
+        self.order.status = 'PAID'
+        self.order.save(using='tenant_test', update_fields=['status'])
+        MembershipLifecycleService.consume_entitlement(
+            membership=membership,
+            entitlement_type='CLASS_SESSIONS',
+            units=Decimal('12.00'),
+            db_alias='tenant_test',
+        )
 
     def test_membership_freeze_and_date_extension(self):
         """Test freezing membership extends validity end date and updates status."""

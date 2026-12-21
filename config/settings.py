@@ -51,8 +51,8 @@ GATE_OFFLINE_ALERT_MIN = int(os.getenv('GATE_OFFLINE_ALERT_MIN', '5'))
 
 # --- Partial-payment membership access ---------------------------------------------------
 # When ON (default), a membership activated against a not-fully-paid order is activated with a
-# flat entitlement cap: the member can use up to PARTIAL_PAYMENT_ENTITLEMENT_CAP sessions/credits
-# immediately, and the full package allocation is restored automatically once the balance is paid.
+# per-successful-payment entitlement cap: each successful installment unlocks up to
+# PARTIAL_PAYMENT_ENTITLEMENT_CAP sessions. The full package allocation is available once the balance is paid.
 # When OFF, membership activation blocks until the order is fully paid (legacy policy behaviour).
 PARTIAL_PAYMENT_ACCESS_ENABLED = os.getenv('PARTIAL_PAYMENT_ACCESS_ENABLED', 'true').lower() in ('true', '1', 't', 'yes')
 PARTIAL_PAYMENT_ENTITLEMENT_CAP = int(os.getenv('PARTIAL_PAYMENT_ENTITLEMENT_CAP', '12'))

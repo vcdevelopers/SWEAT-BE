@@ -42,7 +42,7 @@ def _headers() -> dict:
     return {'Content-Type': 'application/json', 'X-Api-Key': key}
 
 
-def _post(endpoint: str, payload: dict, timeout: int = DEFAULT_TIMEOUT) -> dict:
+def _post(endpoint: str, payload: dict, timeout: int = DEFAULT_TIMEOUT, raise_on_failure: bool = False) -> dict:
     url = _base_url() + endpoint.lstrip('/')
     try:
         resp = requests.post(url, json=payload or {}, headers=_headers(), timeout=timeout)
@@ -57,8 +57,11 @@ def _post(endpoint: str, payload: dict, timeout: int = DEFAULT_TIMEOUT) -> dict:
             f'TWAPI non-JSON response ({endpoint}, HTTP {resp.status_code}): {resp.text[:200]}'
         )
     if isinstance(data, dict) and data.get('Success') is False:
-        # TWAPI returns Success=false with a Message for business errors (e.g. no data).
-        logger.debug('TWAPI %s returned Success=false: %s', endpoint, data.get('Message'))
+        # TWAPI returns Success=false with a Message for business errors (e.g. no data on reads).
+        msg = data.get('Message') or str(data)
+        if raise_on_failure:
+            raise TimeWatchError(f'TWAPI {endpoint} failed: {msg}')
+        logger.debug('TWAPI %s returned Success=false: %s', endpoint, msg)
     return data if isinstance(data, dict) else {}
 
 
@@ -91,9 +94,9 @@ def add_user(user_id, name: str, device_id: str, access_from: str = None,
         payload['AccesstimeTo'] = access_to
     if card:
         payload['Card'] = card
-    return _post('AddUser', payload, timeout=timeout)
+    return _post('AddUser', payload, timeout=timeout, raise_on_failure=True)
 
 
 def delete_user(user_id, device_id: str, timeout: int = DEFAULT_TIMEOUT) -> dict:
     """Remove a user from a device. device_id = device serial."""
-    return _post('DeleteUser', {'UserID': str(user_id), 'DeviceID': device_id}, timeout=timeout)
+    return _post('DeleteUser', {'UserID': str(user_id), 'DeviceID': device_id}, timeout=timeout, raise_on_failure=True)

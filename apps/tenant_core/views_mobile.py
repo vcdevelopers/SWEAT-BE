@@ -100,6 +100,46 @@ def _int_if_whole(v):
     return int(v) if v == int(v) else v
 
 
+# --- Over-allocated mega-pack restriction (Bootcamp) --------------------------------------
+# Business rule: when staff sell a Bootcamp membership with an unusually large base-session
+# allowance (over-allocated at the counter), the member must NOT be able to prolong it --
+# Extend (while active) and post-expiry Reactivation are blocked, and once it expires the pack
+# is hidden from the app entirely. The threshold is measured on BASE/home sessions ONLY:
+# passport (cross-branch) is a cap WITHIN the base, not additive (a 144 + 29-passport pack
+# still counts as 144). Program list and threshold are overridable via settings.
+def _is_megapack_restricted(program, home_allocated_units):
+    """True for an over-allocated pack on a restricted program (default: Bootcamp, strictly >144 base)."""
+    from django.conf import settings as _dj
+    if not program:
+        return False
+    thr = int(getattr(_dj, 'MEGAPACK_SESSION_THRESHOLD', 144) or 144)
+    tokens = [str(t).upper() for t in getattr(_dj, 'MEGAPACK_RESTRICTED_PROGRAMS', ['BOOTCAMP'])]
+    pname = (getattr(program, 'name', '') or '').upper()
+    pcode = (getattr(program, 'code', '') or '').upper()
+    if not any(tok in pname or tok in pcode for tok in tokens):
+        return False
+    try:
+        home = float(home_allocated_units or 0)
+    except (TypeError, ValueError):
+        home = 0.0
+    return home > thr
+
+
+def _membership_is_megapack_restricted(membership, alias):
+    """Resolve the restriction for a Membership (queries its entitlements, de-duped by type
+    like _primary_entitlements so migration duplicates are not double-counted)."""
+    if not membership:
+        return False
+    program = membership.program or (membership.package.program if getattr(membership, 'package', None) else None)
+    if not program:
+        return False
+    from .models_memberships import MembershipEntitlement
+    ents = list(MembershipEntitlement.objects.using(alias).filter(membership=membership))
+    primary = _primary_entitlements(ents)
+    home = sum(float(getattr(e, 'allocated_units', 0) or 0) for e in primary)
+    return _is_megapack_restricted(program, home)
+
+
 def _passport_summary(entitlements):
     """Passport (cross-branch) allowance of one membership: allocated / used / remaining.
     Migration duplicates are collapsed to one row (the most-consumed), like _primary_entitlements."""
@@ -4072,6 +4112,15 @@ class MobileMyCreditsView(APIView):
             elif m.status == 'ACTIVE' and m.start_date and m.start_date > today:
                 effective_status = 'UPCOMING'
 
+            # Over-allocated Bootcamp mega-pack (staff gave >144 base sessions): once expired it is
+            # hidden from the app (no extend/reactivation business). `allocated` here is the de-duped
+            # home-session total (passport is excluded by _primary_entitlements), so the check is on
+            # base sessions only, never base + passport.
+            _mp_prog = m.program or (m.package.program if m.package else None)
+            _mp_restricted = _is_megapack_restricted(_mp_prog, allocated)
+            if _mp_restricted and effective_status == 'EXPIRED':
+                continue
+
             if effective_status in ('ACTIVE', 'FROZEN') and not is_unlimited:
                 total_remaining_credits = round(total_remaining_credits + remaining, 2)
                 if effective_status == 'ACTIVE':
@@ -4112,6 +4161,7 @@ class MobileMyCreditsView(APIView):
                 'days_remaining': days_left,
                 'near_expiry': effective_status == 'ACTIVE' and (days_left <= 7 or (not is_unlimited and remaining <= 2)),
                 'can_renew': effective_status in ('ACTIVE', 'EXPIRED'),
+                'is_extension_restricted': _mp_restricted,
                 'perks': _m_perks,
                 'guest_passes': _m_guest,
                 'passport': _passport,
@@ -6786,9 +6836,12 @@ class MobileMembershipActionsView(APIView):
         except Exception as _ri:
             logger.warning("reactivation info failed: %s", _ri)
             react_info = {}
+        # Over-allocated Bootcamp mega-pack (staff gave >144 base sessions): block post-expiry
+        # reactivation AND validity extension so these packs cannot be prolonged.
+        _mp_restricted = _membership_is_megapack_restricted(active_m, alias)
         reactivation_options = {
-            'enabled': bool(react_calc.get('can_reactivate')),
-            'can_reactivate': bool(react_calc.get('can_reactivate')),
+            'enabled': bool(react_calc.get('can_reactivate')) and not _mp_restricted,
+            'can_reactivate': bool(react_calc.get('can_reactivate')) and not _mp_restricted,
             'fee': float(react_calc.get('fee')) if react_calc.get('fee') is not None else float(pol_cfg.reactivation_fee or 999),
             'tax_inclusive': bool(getattr(pol_cfg, 'charges_tax_inclusive', True)),
             'tax_pct': tax_pct,
@@ -6797,7 +6850,7 @@ class MobileMembershipActionsView(APIView):
             'window_end_date': react_calc.get('window_end_date'),
             'new_end_date': react_calc.get('new_end_date'),
             'reactivation_count': react_calc.get('reactivation_count', 0),
-            'reason': react_calc.get('error'),
+            'reason': ('This package was issued with an extended session allowance and is not eligible for reactivation.' if _mp_restricted else react_calc.get('error')),
             # Days-based pricing: total = reactivation_fee + fee_per_day * days (min_days..max_days)
             'membership_id': str(active_m.id),
             'reactivation_fee': react_info.get('reactivation_fee'),
@@ -6825,7 +6878,8 @@ class MobileMembershipActionsView(APIView):
             'upgrade_options': upgrade_options,
             'reactivation_options': reactivation_options,
             'extend_options': {
-                'enabled': ext_cfg.get('enabled', True),
+                'enabled': ext_cfg.get('enabled', True) and not _mp_restricted,
+                'restricted': _mp_restricted,
                 'available_options': ext_options_list,
                 'min_days': ext_min_days,
                 'max_days': ext_max_days,
@@ -7540,6 +7594,10 @@ class MobileMembershipExtendView(APIView):
         if not active_m:
             return Response({'detail': 'No membership found to extend.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        # Over-allocated Bootcamp mega-pack (>144 base sessions): extension is not permitted.
+        if _membership_is_megapack_restricted(active_m, alias):
+            return Response({'detail': 'This package cannot be extended.'}, status=status.HTTP_400_BAD_REQUEST)
+
         # Resolve authoritative policy config
         pol_cfg = MembershipLifecycleService.get_policy_config(active_m.organization, db_alias=alias)
         max_allowed_days = int(pol_cfg.extension_max_days or 90)
@@ -7808,6 +7866,10 @@ class MobileMembershipReactivationView(APIView):
             )
         if not membership:
             return Response({'detail': 'No membership found to reactivate.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Over-allocated Bootcamp mega-pack (>144 base sessions): reactivation is not permitted.
+        if _membership_is_megapack_restricted(membership, alias):
+            return Response({'detail': 'This package is not eligible for reactivation.'}, status=status.HTTP_400_BAD_REQUEST)
 
         req_days = request.data.get('days')
         if req_days not in (None, ''):

@@ -17,6 +17,7 @@ from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
+HEX_ALPHABET = "0123456789ABCDEF"
 BASE62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 BASE62_BASE = 62
 
@@ -43,34 +44,25 @@ def _dahua_devices(qs):
 
 def generate_compact_qr_token(seed_bytes: Optional[bytes] = None) -> str:
     """
-    Generates a cryptographically secure 128-bit token encoded in Base62.
-    Entropy: 16 bytes = 128 bits.
-    Length: exactly 22 characters (62^22 > 2^128).
-    Math: ceil(128 / log2(62)) = 22 characters.
-    If seed_bytes is provided (16 bytes), produces a deterministic token.
+    Generates a cryptographically secure 64-bit token encoded as 16 uppercase hex characters (0-9, A-F).
+    Entropy: 8 bytes = 64 bits.
+    Length: exactly 16 characters (fits all TimeWatch/Dahua readers including hex-only terminals).
+    If seed_bytes is provided (>= 8 bytes), produces a deterministic token.
     """
     if seed_bytes is None:
-        seed_bytes = secrets.token_bytes(16)
-    num = int.from_bytes(seed_bytes[:16], "big")
-    chars = []
-    while num > 0:
-        num, rem = divmod(num, BASE62_BASE)
-        chars.append(BASE62_ALPHABET[rem])
-    # Left-pad to ensure fixed 22-character length
-    while len(chars) < 22:
-        chars.append(BASE62_ALPHABET[0])
-    return "".join(reversed(chars))
+        seed_bytes = secrets.token_bytes(8)
+    return seed_bytes[:8].hex().upper()
 
 
 def generate_booking_qr_token(booking_id: str, secret_key: str) -> str:
     """
-    Produces a deterministic, cryptographically secure 22-character Base62 token
+    Produces a deterministic, cryptographically secure 16-character uppercase hex token (0-9, A-F)
     bound to a specific booking ID and application secret key via HMAC-SHA256.
     Ensures that re-requesting or refreshing the pass for the same booking always yields
     the identical QR token while preventing token tampering.
     """
     import hmac
-    seed = hmac.new(secret_key.encode("utf-8"), str(booking_id).encode("utf-8"), hashlib.sha256).digest()[:16]
+    seed = hmac.new(secret_key.encode("utf-8"), str(booking_id).encode("utf-8"), hashlib.sha256).digest()[:8]
     return generate_compact_qr_token(seed)
 
 

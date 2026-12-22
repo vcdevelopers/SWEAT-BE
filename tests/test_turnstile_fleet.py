@@ -258,7 +258,7 @@ class TurnstileFleetTests(TestCase):
             self.assertEqual(res_ok.status_code, 200)
             self.assertEqual(res_ok.data['count'], 1)
             item = res_ok.data['tokens'][0]
-            self.assertEqual(len(item['token']), 22)
+            self.assertEqual(len(item['token']), 16)
             self.assertEqual(item['class_category_code'], 'PILATES')
             self.assertIsNotNone(item['occurrence_start'])
             self.assertTrue(AccessPass.objects.using(self.db).filter(booking=self.booking_pilates, status='ACTIVE').exists())
@@ -598,7 +598,7 @@ class TurnstileFleetTests(TestCase):
             confirmation_status='CONFIRMED',
         )
         trial_token = generate_trial_qr_token(str(trial.id), settings.SECRET_KEY)
-        self.assertEqual(len(trial_token), 22)
+        self.assertEqual(len(trial_token), 16)
 
         # 1. active-tokens returns trial token with class category metadata & creates AccessPass
         with patch.dict(os.environ, {'TURNSTILE_SYNC_SECRET': self.sync_secret}):

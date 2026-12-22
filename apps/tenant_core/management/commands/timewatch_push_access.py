@@ -19,6 +19,7 @@ from django.utils import timezone
 
 
 ACTIVE = ['CONFIRMED', 'RESERVED']
+PAST_START_GRACE_MIN = 12  # include classes up to ~10m past start (catches last-minute bookings through the :10 cron run)
 
 
 class Command(BaseCommand):
@@ -54,11 +55,11 @@ class Command(BaseCommand):
             qs = qs.filter(id=opts['booking'])
         else:
             now = timezone.now()
-            # Push classes that start within the window AND any class still in progress (end >= now),
-            # so a late/walk-in booking made minutes before (or just after) start still gets onto the
-            # gate instead of falling through the forward-only window.
+            # Push classes that start within the window AND up to PAST_START_GRACE_MIN past start,
+            # so a last-minute booking made minutes before start is still picked up through the :10 run
+            # without re-pushing every 5 minutes for the rest of the class.
             qs = qs.filter(status__in=ACTIVE,
-                           occurrence__end_at__gte=now,
+                           occurrence__start_at__gte=now - timedelta(minutes=PAST_START_GRACE_MIN),
                            occurrence__start_at__lte=now + timedelta(minutes=opts['window_min']))
             if opts['member']:
                 m = opts['member']
@@ -85,7 +86,7 @@ class Command(BaseCommand):
             now = timezone.now()
             tq = (TrialBooking.objects.using(alias).select_related('lead')
                   .filter(status__in=reg_svc.TRIAL_ACTIVE_STATUSES,
-                          scheduled_end__gte=now,
+                          scheduled_start__gte=now - timedelta(minutes=PAST_START_GRACE_MIN),
                           scheduled_start__lte=now + timedelta(minutes=opts['window_min']))
                   .exclude(confirmation_status__in=reg_svc.TRIAL_DEAD_CONFIRMATION)
                   .exclude(branch_id__isnull=True))

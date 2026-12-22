@@ -30,7 +30,7 @@ from apps.tenant_core.services_access_control import (
     generate_compact_qr_token,
     hash_qr_token,
     verify_qr_token,
-    BASE62_ALPHABET,
+    HEX_ALPHABET,
 )
 from apps.tenant_core.services_bookings import BookingWaitlistAttendanceService
 from apps.tenant_core.views_bookings import AccessControlBulkIngestView, AccessControlSyncPassesView, TurnstileVerifyPunchView
@@ -149,11 +149,11 @@ class TimeWatchTurnstileV2Tests(TestCase):
         )
 
     def test_compact_token_entropy_and_format(self):
-        """Token must be exactly 22 chars Base62 with 128-bit CSPRNG entropy."""
+        """Token must be exactly 16 chars uppercase hex (0-9, A-F)."""
         token = generate_compact_qr_token()
-        self.assertEqual(len(token), 22)
+        self.assertEqual(len(token), 16)
         for char in token:
-            self.assertIn(char, BASE62_ALPHABET)
+            self.assertIn(char, HEX_ALPHABET)
 
         # Uniqueness test across 50 tokens
         tokens = {generate_compact_qr_token() for _ in range(50)}
@@ -178,7 +178,7 @@ class TimeWatchTurnstileV2Tests(TestCase):
 
         data = response.data
         self.assertIn('qr_token', data)
-        self.assertEqual(len(data['qr_token']), 22)
+        self.assertEqual(len(data['qr_token']), 16)
         self.assertEqual(data['booking_number'], self.booking.booking_number)
 
         # Verify AccessPass created
@@ -427,7 +427,7 @@ class TimeWatchTurnstileV2Tests(TestCase):
         self.assertEqual(res1.status_code, 200)
         self.assertTrue(res1.data['has_booking'])
         self.assertEqual(res1.data['booking_id'], str(self.booking.id))
-        self.assertEqual(len(res1.data['compact_token']), 22)
+        self.assertEqual(len(res1.data['compact_token']), 16)
 
         expected_token = generate_booking_qr_token(self.booking.id, settings.SECRET_KEY)
         self.assertEqual(res1.data['compact_token'], expected_token)

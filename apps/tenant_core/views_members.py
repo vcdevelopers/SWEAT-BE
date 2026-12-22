@@ -4806,7 +4806,40 @@ class MemberViewSet(viewsets.ViewSet):
         if getattr(target_branch, 'status', 'ACTIVE') != 'ACTIVE':
             return Response({'error': f"Target branch '{target_branch.name}' is inactive and cannot receive membership transfers."}, status=status.HTTP_400_BAD_REQUEST)
 
-        active_m = Membership.objects.using(alias).filter(user_profile=profile).exclude(status='CANCELLED').order_by('-created_at').first()
+        # Staff may pass a specific membership_id to move. A member can hold more than one
+        # active membership (e.g. two packs at different branches); in that case we must NOT
+        # silently pick the newest one — the staff member chooses which membership to transfer.
+        requested_membership_id = request.data.get('membership_id')
+        active_list = list(
+            Membership.objects.using(alias)
+            .filter(user_profile=profile)
+            .exclude(status='CANCELLED')
+            .order_by('-created_at')
+        )
+        if requested_membership_id:
+            active_m = next((m for m in active_list if str(m.id) == str(requested_membership_id)), None)
+            if not active_m:
+                return Response({'error': 'Selected membership was not found or is not active for this member.'}, status=status.HTTP_400_BAD_REQUEST)
+        elif len(active_list) > 1:
+            return Response({
+                'error': 'This member has multiple active memberships. Please choose which one to transfer.',
+                'requires_membership_selection': True,
+                'memberships': [
+                    {
+                        'membership_id': str(m.id),
+                        'membership_number': m.membership_number,
+                        'package_name': (m.package.name if m.package else (m.program.name if m.program else 'Membership')),
+                        'home_branch': m.home_branch.name if m.home_branch else None,
+                        'home_branch_id': str(m.home_branch_id) if m.home_branch_id else None,
+                        'status': m.status,
+                        'end_date': str(m.end_date) if m.end_date else None,
+                    }
+                    for m in active_list
+                ],
+            }, status=status.HTTP_400_BAD_REQUEST)
+        else:
+            active_m = active_list[0] if active_list else None
+
         if active_m:
             if active_m.home_branch_id == target_branch.id:
                 return Response({'error': f"Member is already assigned to '{target_branch.name}' as home branch."}, status=status.HTTP_400_BAD_REQUEST)

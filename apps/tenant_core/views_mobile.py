@@ -4055,7 +4055,7 @@ class MobileMyCreditsView(APIView):
             .filter(
                 user_profile=profile,
             )
-            .select_related('package', 'package__program', 'program')
+            .select_related('package', 'package__program', 'program', 'package_version')
             .prefetch_related('entitlements')
             .order_by('-created_at')
         )
@@ -4114,6 +4114,19 @@ class MobileMyCreditsView(APIView):
             _mp_prog = m.program or (m.package.program if m.package else None)
             _mp_restricted = _is_megapack_restricted(_mp_prog, allocated)
             if _mp_restricted and effective_status == 'EXPIRED':
+                continue
+
+            # Hide EXPIRED free-trial packs. A free trial is never booked from or reactivated, and
+            # surfacing it makes the member app pick it as a program's booking context over an active
+            # Elite/credit wallet (e.g. an Elite member opening Bootcamp saw "BOOTCAMP - TRIAL SESSION /
+            # no credits" instead of their Elite credits).
+            _pv = m.package_version
+            _is_trial_pack = bool(
+                getattr(_pv, 'is_trial', False)
+                or getattr(_pv, 'is_trial_package', False)
+                or getattr(_pv, 'only_for_trial', False)
+            )
+            if _is_trial_pack and effective_status == 'EXPIRED':
                 continue
 
             if effective_status in ('ACTIVE', 'FROZEN') and not is_unlimited:

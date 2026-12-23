@@ -5233,19 +5233,34 @@ class LeadConversionService:
                 order_item = order.items.using(alias).filter(item_type='PACKAGE').first()
 
                 # ── Optional coupon redemption BEFORE payment (if order pending) ──
+                # A reused PENDING_PAYMENT order (recovered from an interrupted attempt)
+                # may already carry a coupon. Make this idempotent: skip re-redeeming the
+                # same coupon, and surface a clear message if a different coupon is sent.
                 if order.status == 'PENDING_PAYMENT' and coupon_code and coupon_code.strip():
                     from .services_discounts import DiscountCouponEngineService
-                    try:
-                        DiscountCouponEngineService.redeem_coupon(
-                            order=order,
-                            code_str=coupon_code,
-                            user_profile=user_profile,
-                            created_by_user=actor_user,
-                            db_alias=alias,
-                        )
-                        order.refresh_from_db(using=alias)
-                    except ValidationError as e:
-                        raise ValidationError(f"Coupon error: {e.message if hasattr(e, 'message') else str(e)}")
+                    from .models_discounts import DiscountRedemption
+                    requested_code = coupon_code.strip().upper()
+                    existing_red = DiscountRedemption.objects.using(alias).filter(order=order).first()
+                    if existing_red is not None:
+                        applied_code = (getattr(existing_red.discount_code, 'code', '') or '').strip().upper()
+                        if applied_code and applied_code != requested_code:
+                            raise ValidationError(
+                                f"Coupon error: A different coupon ('{applied_code}') is already applied to this order. "
+                                f"Remove it before applying '{requested_code}'."
+                            )
+                        # Same coupon already applied on the reused order -> no-op.
+                    else:
+                        try:
+                            DiscountCouponEngineService.redeem_coupon(
+                                order=order,
+                                code_str=coupon_code,
+                                user_profile=user_profile,
+                                created_by_user=actor_user,
+                                db_alias=alias,
+                            )
+                            order.refresh_from_db(using=alias)
+                        except ValidationError as e:
+                            raise ValidationError(f"Coupon error: {e.message if hasattr(e, 'message') else str(e)}")
 
                 # Authoritative balance and partial payment validation
                 from .services_payment_policy import PaymentPolicyService

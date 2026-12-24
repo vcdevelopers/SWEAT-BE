@@ -4072,6 +4072,14 @@ class MobileMyCreditsView(APIView):
         passport_unlimited = False
 
         for m in memberships:
+            # Hide UNPAID memberships. A PENDING_PAYMENT membership is a purchase that was
+            # started but never paid (its order is PENDING_PAYMENT with nothing paid); it is not
+            # a pack the member owns. Surfacing it makes the app list a package the member never
+            # bought (e.g. an Elite-only member seeing a phantom "Recovery" plan in the program
+            # switcher). On any payment the system flips the membership to ACTIVE, so a paid or
+            # partially-paid pack is never left at PENDING_PAYMENT and is unaffected by this skip.
+            if m.status == 'PENDING_PAYMENT':
+                continue
             _all_ents = list(m.entitlements.all())
             entitlements = _primary_entitlements(_all_ents)
             _passport = _passport_summary(_all_ents)

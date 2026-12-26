@@ -5,7 +5,8 @@ Members access gates with a per-class QR only (no face). For each booking we reg
 member on their branch's IN+OUT devices via TWAPI AddUser:
   - UserID  = a device id we assign and reuse per member (stored in TimeWatchRegistration).
   - Card    = the booking's deterministic QR token (what the member's app shows).
-  - window  = [class_start - PRE_MIN, class_end + POST_MIN] (the device enforces this).
+  - window  = ENTRY readers [class_start - PRE_MIN, class_start + ENTRY_CLOSE_MIN];
+              EXIT readers [class_start - PRE_MIN, class_end + POST_MIN] (the device enforces this).
 
 All device writes are gated by settings.TIMEWATCH_REGISTRATION_ENABLED (OFF by default) and
 never fire on a dry run. The ledger (TimeWatchRegistration) is the source of truth for
@@ -26,6 +27,20 @@ logger = logging.getLogger(__name__)
 IST = timezone.get_fixed_timezone(330)
 PRE_MIN = 10   # open the access window this many minutes before class start
 POST_MIN = 30  # ...and keep it this many minutes after class end (members can exit up to 30 min after)
+ENTRY_CLOSE_MIN = 6  # ENTRY readers stop admitting this many minutes after class start (no-show cutoff)
+
+
+def _device_window(dev, start_at, access_from, access_to):
+    """Per-reader access window.
+
+    ENTRY readers admit only [start - PRE_MIN, start + ENTRY_CLOSE_MIN] — a member who has
+    not scanned in by +ENTRY_CLOSE_MIN is a no-show and the gate no longer lets them in.
+    EXIT readers keep the full [start - PRE_MIN, end + POST_MIN] window so a member can always
+    scan out (including leaving early), never trapped inside.
+    """
+    if getattr(dev, 'direction', 'ENTRY') == 'EXIT':
+        return access_from, access_to
+    return access_from, start_at + timedelta(minutes=ENTRY_CLOSE_MIN)
 
 
 def _fmt(dt):
@@ -93,9 +108,10 @@ def push_booking_access(alias, booking, dry_run=False):
     access_to = occ.end_at + timedelta(minutes=POST_MIN)
 
     for dev in devices:
+        dev_from, dev_to = _device_window(dev, occ.start_at, access_from, access_to)
         if dry_run:
-            logger.info('[dry-run] AddUser uid=%s card=%s… dev=%s window=%s..%s',
-                        tw_user_id, card[:6], dev.device_serial, _fmt(access_from), _fmt(access_to))
+            logger.info('[dry-run] AddUser uid=%s card=%s… dev=%s(%s) window=%s..%s',
+                        tw_user_id, card[:6], dev.device_serial, dev.direction, _fmt(dev_from), _fmt(dev_to))
             result['pushed'] += 1
             continue
 
@@ -107,8 +123,8 @@ def push_booking_access(alias, booking, dry_run=False):
         reg.branch_id = booking.branch_id
         reg.tw_user_id = tw_user_id
         reg.card = card
-        reg.access_from = access_from
-        reg.access_to = access_to
+        reg.access_from = dev_from
+        reg.access_to = dev_to
 
         if not enabled:
             reg.status = 'PENDING'
@@ -120,7 +136,7 @@ def push_booking_access(alias, booking, dry_run=False):
         try:
             services_timewatch.add_user(
                 user_id=tw_user_id, name=name, device_id=dev.device_serial,
-                access_from=_fmt(access_from), access_to=_fmt(access_to), card=card,
+                access_from=_fmt(dev_from), access_to=_fmt(dev_to), card=card,
             )
             reg.status = 'PUSHED'
             reg.pushed_at = timezone.now()
@@ -167,13 +183,14 @@ def assign_trial_tw_user_id(alias, trial):
 
 
 def _trial_window(alias, trial):
+    """Returns (class_start, access_from, access_to) — start is needed for the ENTRY cap."""
     start, end = trial.scheduled_start, trial.scheduled_end
     if trial.class_occurrence_id:
         from .models_bookings import ClassOccurrence
         occ = ClassOccurrence.objects.using(alias).filter(id=trial.class_occurrence_id).first()
         if occ:
             start, end = occ.start_at, occ.end_at
-    return start - timedelta(minutes=PRE_MIN), (end or start + timedelta(hours=1)) + timedelta(minutes=POST_MIN)
+    return start, start - timedelta(minutes=PRE_MIN), (end or start + timedelta(hours=1)) + timedelta(minutes=POST_MIN)
 
 
 def push_trial_access(alias, trial, dry_run=False):
@@ -192,12 +209,13 @@ def push_trial_access(alias, trial, dry_run=False):
     lead = trial.lead
     name = (f"{getattr(lead, 'first_name', '') or ''} {getattr(lead, 'last_name', '') or ''}".strip()
             or 'Trial guest')[:60]
-    access_from, access_to = _trial_window(alias, trial)
+    start_at, access_from, access_to = _trial_window(alias, trial)
 
     for dev in devices:
+        dev_from, dev_to = _device_window(dev, start_at, access_from, access_to)
         if dry_run:
-            logger.info('[dry-run] AddUser trial uid=%s card=%s… dev=%s window=%s..%s',
-                        tw_user_id, card[:6], dev.device_serial, _fmt(access_from), _fmt(access_to))
+            logger.info('[dry-run] AddUser trial uid=%s card=%s… dev=%s(%s) window=%s..%s',
+                        tw_user_id, card[:6], dev.device_serial, dev.direction, _fmt(dev_from), _fmt(dev_to))
             result['pushed'] += 1
             continue
 
@@ -209,8 +227,8 @@ def push_trial_access(alias, trial, dry_run=False):
         reg.branch_id = trial.branch_id
         reg.tw_user_id = tw_user_id
         reg.card = card
-        reg.access_from = access_from
-        reg.access_to = access_to
+        reg.access_from = dev_from
+        reg.access_to = dev_to
 
         if not enabled:
             reg.status = 'PENDING'
@@ -222,7 +240,7 @@ def push_trial_access(alias, trial, dry_run=False):
         try:
             services_timewatch.add_user(
                 user_id=tw_user_id, name=name, device_id=dev.device_serial,
-                access_from=_fmt(access_from), access_to=_fmt(access_to), card=card,
+                access_from=_fmt(dev_from), access_to=_fmt(dev_to), card=card,
             )
             reg.status = 'PUSHED'
             reg.pushed_at = timezone.now()

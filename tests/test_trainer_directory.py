@@ -9,6 +9,7 @@ from apps.tenant_core.models_org import Organization, Location, Branch
 from apps.tenant_core.models_users import TenantUser
 from apps.tenant_core.models_rbac import Role, RoleAssignment
 from apps.tenant_core.models_workforce import UserProfile, EmployeeProfile, TrainerProfile
+from apps.tenant_core.serializers_workforce import TrainerProfileSerializer
 from apps.tenant_core.views_workforce import TrainerProfileViewSet
 
 
@@ -71,3 +72,42 @@ class TrainerDirectoryTests(TestCase):
         disabled.role.status = 'INACTIVE'
         disabled.role.save()
         self.assertEqual(self.directory(), set())
+
+    def test_trainer_name_edit_updates_profile_and_login_user(self):
+        user, _ = self.staff('TRAINER')
+        user.first_name = 'Pravin'
+        user.last_name = 'Trainer'
+        user.save(using='tenant_test', update_fields=['first_name', 'last_name'])
+        profile = UserProfile.objects.create(
+            user=user,
+            first_name_snapshot='Pravin',
+            last_name_snapshot='Trainer',
+        )
+        employee = EmployeeProfile.objects.create(
+            user_profile=profile,
+            organization=self.org,
+            employee_code='EMP-TRAINER',
+            designation='Trainer',
+        )
+        trainer = TrainerProfile.objects.create(
+            employee_profile=employee,
+            trainer_code='TR-TRAINER',
+        )
+
+        serializer = TrainerProfileSerializer(
+            trainer,
+            data={'first_name': 'Praveen', 'last_name': 'Nair'},
+            partial=True,
+        )
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        updated = serializer.save()
+
+        profile.refresh_from_db()
+        user.refresh_from_db()
+        self.assertEqual(profile.first_name_snapshot, 'Praveen')
+        self.assertEqual(profile.last_name_snapshot, 'Nair')
+        self.assertEqual(user.first_name, 'Praveen')
+        self.assertEqual(user.last_name, 'Nair')
+        self.assertEqual(user.display_name, 'Praveen Nair')
+        self.assertEqual(serializer.data['trainer_name'], 'Praveen Nair')
+        self.assertEqual(updated.id, trainer.id)

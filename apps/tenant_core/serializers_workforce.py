@@ -3,6 +3,8 @@ apps/tenant_core/serializers_workforce.py — DRF Serializers for Layer 2 Module
 """
 
 from rest_framework import serializers
+from django.db import transaction
+from config.routers import get_tenant_db_alias
 from .models_workforce import (
     UserProfile,
     EmployeeProfile,
@@ -66,6 +68,16 @@ class TrainerSpecialtyAssignmentSerializer(serializers.ModelSerializer):
 
 class TrainerProfileSerializer(serializers.ModelSerializer):
     trainer_name = serializers.SerializerMethodField()
+    first_name = serializers.CharField(
+        source='employee_profile.user_profile.first_name_snapshot',
+        required=False,
+        allow_blank=True,
+    )
+    last_name = serializers.CharField(
+        source='employee_profile.user_profile.last_name_snapshot',
+        required=False,
+        allow_blank=True,
+    )
     employee_code = serializers.CharField(source='employee_profile.employee_code', read_only=True)
     email = serializers.CharField(source='employee_profile.user_profile.user.email', read_only=True)
     user_id = serializers.UUIDField(source='employee_profile.user_profile.user.id', read_only=True)
@@ -218,17 +230,85 @@ class TrainerProfileSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         category_ids = validated_data.pop('category_ids', None)
-        instance = super().create(validated_data)
+        name_data = self._extract_name_data(validated_data)
+        with transaction.atomic(using=self._db_alias()):
+            instance = super().create(validated_data)
+            self._update_linked_name(instance, name_data)
         if category_ids is not None:
             self._sync_categories(instance, category_ids)
         return instance
 
     def update(self, instance, validated_data):
         category_ids = validated_data.pop('category_ids', None)
-        instance = super().update(instance, validated_data)
+        name_data = self._extract_name_data(validated_data)
+        old_name = self.get_trainer_name(instance)
+        with transaction.atomic(using=self._db_alias(instance)):
+            instance = super().update(instance, validated_data)
+            self._update_linked_name(instance, name_data)
+            if name_data:
+                from .services_reliability import record_business_audit
+                request = self.context.get('request')
+                new_name = self.get_trainer_name(instance)
+                record_business_audit(
+                    organization=instance.employee_profile.organization,
+                    module='workforce',
+                    action_code='TRAINER_NAME_UPDATED',
+                    entity_type='TrainerProfile',
+                    entity_id=instance.id,
+                    actor_user=getattr(request, 'user', None),
+                    event_description='Trainer name updated from the trainer profile.',
+                    before_data={'trainer_name': old_name},
+                    after_data={'trainer_name': new_name},
+                    db_alias=self._db_alias(instance),
+                )
         if category_ids is not None:
             self._sync_categories(instance, category_ids)
         return instance
+
+    def _db_alias(self, instance=None):
+        if instance and instance._state.db:
+            return instance._state.db
+        request = self.context.get('request')
+        return (
+            get_tenant_db_alias()
+            or getattr(getattr(request, 'user', None), '_db_alias', None)
+            or 'default'
+        )
+
+    @staticmethod
+    def _extract_name_data(validated_data):
+        employee_data = validated_data.pop('employee_profile', {})
+        return employee_data.get('user_profile', {})
+
+    @staticmethod
+    def _update_linked_name(instance, name_data):
+        if not name_data:
+            return
+        user_profile = instance.employee_profile.user_profile
+        user = user_profile.user
+        profile_fields = []
+        user_fields = []
+        for field_name in ('first_name_snapshot', 'last_name_snapshot'):
+            if field_name not in name_data:
+                continue
+            value = name_data[field_name]
+            setattr(user_profile, field_name, value)
+            setattr(user, field_name.removesuffix('_snapshot'), value)
+            profile_fields.append(field_name)
+            user_fields.append(field_name.removesuffix('_snapshot'))
+        if not profile_fields:
+            return
+        alias = instance._state.db or 'default'
+        user.display_name = user.full_name
+        user_profile.save(using=alias, update_fields=profile_fields + ['updated_at'])
+        user.save(using=alias, update_fields=user_fields + ['display_name', 'updated_at'])
+
+    @staticmethod
+    def get_trainer_name(instance):
+        user_profile = instance.employee_profile.user_profile
+        first = user_profile.first_name_snapshot or user_profile.user.first_name
+        last = user_profile.last_name_snapshot or user_profile.user.last_name
+        return f'{first} {last}'.strip()
 
     def _sync_categories(self, instance, category_ids):
         from django.db import transaction

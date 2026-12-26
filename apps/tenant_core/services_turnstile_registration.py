@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 IST = timezone.get_fixed_timezone(330)
 PRE_MIN = 10   # open the access window this many minutes before class start
-POST_MIN = 10  # ...and keep it this many minutes after class end
+POST_MIN = 30  # ...and keep it this many minutes after class end (members can exit up to 30 min after)
 
 
 def _fmt(dt):

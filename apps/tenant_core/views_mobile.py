@@ -2178,12 +2178,18 @@ class MobileScheduleView(APIView):
 
             has_started = bool(occ.start_at and occ.start_at <= now) or has_ended
             is_in_progress = bool(has_started and not has_ended)
+            # Booking stays open until +BOOKING_GRACE_AFTER_START_MIN after start (access-control spec §4);
+            # the first few minutes of a class are still bookable even though it has technically started.
+            from .services_bookings import BOOKING_GRACE_AFTER_START_MIN
+            booking_cutoff_passed = bool(
+                occ.start_at and (occ.start_at + timedelta(minutes=BOOKING_GRACE_AFTER_START_MIN)) <= now
+            ) or has_ended
 
             # Regular member booking state
             if has_ended:
                 booking_state = 'ENDED'
                 is_bookable = False
-            elif is_in_progress:
+            elif booking_cutoff_passed:
                 booking_state = 'IN_PROGRESS'
                 is_bookable = False
             elif not is_full:
@@ -2355,7 +2361,7 @@ class MobileScheduleView(APIView):
                         is_included = False
                         ineligible_reason = f"Maximum upcoming bookings ({schedule_max_upcoming}) reached."
 
-            can_book_flag = is_bookable and is_included and not is_full and not has_started and not has_ended
+            can_book_flag = is_bookable and is_included and not is_full and not booking_cutoff_passed and not has_ended
 
             results.append({
                 'id': str(occ.id),
@@ -2405,7 +2411,7 @@ class MobileScheduleView(APIView):
                 'booking_state': booking_state,
                 'is_bookable': is_bookable,
                 'can_book': can_book_flag,
-                'can_waitlist': is_bookable and is_full and is_waitlist_open and not has_started and not has_ended,
+                'can_waitlist': is_bookable and is_full and is_waitlist_open and not booking_cutoff_passed and not has_ended,
                 'has_started': has_started,
                 'has_ended': has_ended,
                 'is_in_progress': is_in_progress,

@@ -40,6 +40,10 @@ from .context import get_current_tenant_db_alias
 # ---------------------------------------------------------------------------
 _TRIAL_DEAD_STATUSES = ['CANCELLED', 'RESCHEDULED', 'DECLINED', 'NO_SHOW']
 
+# Booking stays open until this many minutes AFTER class start (access-control spec §4:
+# "Booking remains open until approximately +4 minutes"). Beyond this it is a no-show / late entry.
+BOOKING_GRACE_AFTER_START_MIN = 4
+
 
 def program_id_for_occurrence(occurrence) -> Optional[Any]:
     """Program id for a class occurrence, via its template (None if unavailable)."""
@@ -962,7 +966,9 @@ class BookingWaitlistAttendanceService:
                 'reason_code': 'OCCURRENCE_COMPLETED',
                 'reason_message': 'This class session is already completed.',
             }
-        if occurrence.start_at and occurrence.start_at <= now and not is_staff:
+        if (occurrence.start_at
+                and (occurrence.start_at + timedelta(minutes=BOOKING_GRACE_AFTER_START_MIN)) <= now
+                and not is_staff):
             return {
                 'eligible': False,
                 'reason_code': 'PAST_OCCURRENCE',
@@ -1493,7 +1499,7 @@ class BookingWaitlistAttendanceService:
                     raise ValidationError("Cannot book a class occurrence that is completed.")
                 if effective_end_at and effective_end_at <= now:
                     raise ValidationError("Cannot book a class occurrence that has already ended.")
-                if occurrence.start_at and occurrence.start_at <= now:
+                if occurrence.start_at and (occurrence.start_at + timedelta(minutes=BOOKING_GRACE_AFTER_START_MIN)) <= now:
                     raise ValidationError("Cannot book a class occurrence that has already started.")
 
             # 2. Prevent duplicate active booking (guest passes allow a member to bring a distinct guest)

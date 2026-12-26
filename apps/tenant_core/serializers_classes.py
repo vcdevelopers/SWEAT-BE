@@ -408,14 +408,35 @@ class ClassScheduleRuleSerializer(serializers.ModelSerializer):
 class ClassOccurrenceTrainerSerializer(serializers.ModelSerializer):
     trainer_name = serializers.SerializerMethodField()
     trainer_code = serializers.SerializerMethodField()
+    role_label = serializers.SerializerMethodField()
 
     class Meta:
         model = ClassOccurrenceTrainer
         fields = [
             'id', 'occurrence', 'trainer_profile', 'trainer_code', 'trainer_name',
-            'trainer_role', 'status', 'assigned_at', 'created_at'
+            'trainer_role', 'role_label', 'status', 'assigned_at', 'created_at'
         ]
         read_only_fields = ['id', 'assigned_at', 'created_at']
+
+    def get_role_label(self, obj):
+        """The assignee's actual system role (e.g. Trainer, Admin) for display, instead of
+        the per-occurrence LEAD/ASSISTANT role. Falls back to user_type, then 'Trainer'."""
+        try:
+            tp = obj.trainer_profile
+            emp = getattr(tp, 'employee_profile', None) if tp else None
+            up = getattr(emp, 'user_profile', None) if emp else None
+            user = getattr(up, 'user', None) if up else None
+            if not user:
+                return 'Trainer'
+            alias = obj._state.db or 'default'
+            ra = (user.role_assignments.using(alias)
+                  .filter(is_active=True, status='ACTIVE', role__is_active=True)
+                  .select_related('role').order_by('assigned_at').first())
+            if ra and ra.role and ra.role.name:
+                return ra.role.name
+            return getattr(user, 'user_type', None) or 'Trainer'
+        except Exception:
+            return 'Trainer'
 
     def get_trainer_code(self, obj):
         try:

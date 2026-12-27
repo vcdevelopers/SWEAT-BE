@@ -867,6 +867,28 @@ class VerifyOTPView(APIView):
             user.phone_verified_at = now
             user.save(using=alias, update_fields=['status', 'is_login_allowed', 'phone_verified_at'])
 
+        # Self-heal Oct-2026 migration accounts. The migration bulk-archived ~39k member rows
+        # (status=ARCHIVED, is_login_allowed=False, synthetic @sweatfitwellness.local email, no
+        # membership). Such a member can neither log in nor sign up fresh on their own number.
+        # The resolver above always prefers an ACTIVE/login-allowed row, so reaching here with an
+        # ARCHIVED user means this archived record is the ONLY account on the phone (duplicate
+        # cases already resolved to the real active account). Revive it on successful OTP instead
+        # of dead-ending. Scoped tightly (archived + login-blocked + placeholder email + zero
+        # memberships) so genuinely blocked/banned accounts (BLOCKED/DEACTIVATED/SUSPENDED, real
+        # email) are never auto-revived.
+        if (
+            user.status == 'ARCHIVED'
+            and not user.is_login_allowed
+            and (user.email or '').endswith('@sweatfitwellness.local')
+            and not Membership.objects.using(alias).filter(user_profile__user=user).exists()
+        ):
+            user.status = 'ACTIVE'
+            user.is_login_allowed = True
+            if not user.phone_verified_at:
+                user.phone_verified_at = now
+            user.save(using=alias, update_fields=['status', 'is_login_allowed', 'phone_verified_at'])
+            logger.info("Self-healed archived migration account on OTP login: user_id=%s", user.id)
+
         # Verify active status
         if user.status not in ('ACTIVE',) or not user.is_login_allowed:
             return Response(

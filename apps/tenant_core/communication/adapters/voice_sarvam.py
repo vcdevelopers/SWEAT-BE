@@ -186,11 +186,24 @@ class SarvamVoiceAdapter(BaseCommunicationAdapter):
             except Exception:
                 pass
             logger.error("Sarvam Instant Outbound HTTPError %s: %s", http_err.code, err_body[:200])
+            # Map known provider errors to clear, staff-readable codes/messages instead of raw JSON.
+            if http_err.code == 402 or 'insufficient balance' in err_body.lower():
+                err_code = 'INSUFFICIENT_BALANCE'
+                err_msg = 'AI calling account is out of balance. Please recharge the Sarvam account to resume calls.'
+            elif http_err.code in (401, 403):
+                err_code = 'AUTH_FAILED'
+                err_msg = 'AI calling rejected the credentials. Check the Sarvam API key / account settings.'
+            elif http_err.code == 429:
+                err_code = 'RATE_LIMITED'
+                err_msg = 'AI calling is being rate-limited by Sarvam. Please try again shortly.'
+            else:
+                err_code = f"HTTP_{http_err.code}"
+                err_msg = f"AI calling failed (Sarvam HTTP {http_err.code}): {err_body[:160]}"
             return ProviderSendResult(
                 success=False,
                 status='FAILED',
-                error_code=f"HTTP_{http_err.code}",
-                error_message=f"Sarvam HTTP {http_err.code}: {err_body[:200]}",
+                error_code=err_code,
+                error_message=err_msg,
                 raw_response={'status_code': http_err.code, 'body': err_body[:500]},
             )
 

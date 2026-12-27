@@ -713,6 +713,14 @@ class RazorpayPaymentFinalizerService:
                         approved_by_user=actor_user, db_alias=alias,
                     )
                     _em.refresh_from_db(using=alias)
+                # Stamp the paid order as FULFILLED once the extension exists on the membership
+                # (applied just now or on an earlier run). Previously only the mobile verify path
+                # stamped fulfillment, so webhook/recovery-applied extensions stayed UNFULFILLED and
+                # looked un-processed in CRM/reports.
+                if _em and order.fulfillment_status != 'FULFILLED' and _MExt.objects.using(alias).filter(reason_text__contains=order.order_number).exists():
+                    order.fulfillment_status = 'FULFILLED'
+                    order.fulfilled_at = timezone.now()
+                    order.save(using=alias, update_fields=['fulfillment_status', 'fulfilled_at', 'updated_at'])
                 return {
                     'status': 'PAID', 'order_id': str(order.id), 'order_number': order.order_number,
                     'order_type': order.order_type, 'extension_applied': bool(_em and not _ealready),
@@ -752,6 +760,10 @@ class RazorpayPaymentFinalizerService:
                 elif not _rm:
                     _rerror = 'Membership for this reactivation order was not found.'
                     logger.error("Paid REACTIVATION order %s has no membership_id in notes", order.order_number)
+                if _rm and (_rapplied or _ralready) and order.fulfillment_status != 'FULFILLED':
+                    order.fulfillment_status = 'FULFILLED'
+                    order.fulfilled_at = timezone.now()
+                    order.save(using=alias, update_fields=['fulfillment_status', 'fulfilled_at', 'updated_at'])
                 return {
                     'status': 'PAID', 'order_id': str(order.id), 'order_number': order.order_number,
                     'order_type': order.order_type, 'reactivation_applied': _rapplied,
@@ -796,6 +808,10 @@ class RazorpayPaymentFinalizerService:
                         logger.error("Paid FREEZE order %s could not be applied: %s", order.order_number, _fe)
                 elif not _fm:
                     _ferr = 'Membership for this freeze order was not found.'
+                if _fm and (_fapplied or _falready) and order.fulfillment_status != 'FULFILLED':
+                    order.fulfillment_status = 'FULFILLED'
+                    order.fulfilled_at = timezone.now()
+                    order.save(using=alias, update_fields=['fulfillment_status', 'fulfilled_at', 'updated_at'])
                 return {
                     'status': 'PAID', 'order_id': str(order.id), 'order_number': order.order_number,
                     'order_type': order.order_type, 'freeze_applied': _fapplied,
@@ -837,6 +853,10 @@ class RazorpayPaymentFinalizerService:
                         logger.error("Paid PASSPORT order %s could not be applied: %s", order.order_number, _pe2)
                 elif not _pm:
                     _perr = 'Active membership for this passport order was not found.'
+                if _pm and (_papplied or _palready) and order.fulfillment_status != 'FULFILLED':
+                    order.fulfillment_status = 'FULFILLED'
+                    order.fulfilled_at = timezone.now()
+                    order.save(using=alias, update_fields=['fulfillment_status', 'fulfilled_at', 'updated_at'])
                 return {
                     'status': 'PAID', 'order_id': str(order.id), 'order_number': order.order_number,
                     'order_type': order.order_type, 'passport_applied': _papplied,

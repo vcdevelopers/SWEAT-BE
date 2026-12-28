@@ -554,7 +554,7 @@ class ClassSchedulingService:
                 actor_user_type = str(getattr(actor, 'user_type', '')).upper()
 
                 admin_roles = {
-                    'ADMIN', 'SUPER_ADMIN', 'ORG_ADMIN', 'BRANCH_MANAGER', 'MANAGER', 'STAFF',
+                    'ADMIN', 'SUPER_ADMIN', 'ORG_ADMIN', 'HR', 'BRANCH_MANAGER', 'MANAGER', 'STAFF',
                     'ORGANIZATION_ADMIN', 'ORGANIZATION_ADMINISTRATOR'
                 }
 

@@ -1457,6 +1457,24 @@ class TenantUserViewSet(TenantScopeMixin, TenantDBMixin, viewsets.ModelViewSet):
         """Administrative password reset for a tenant user."""
         user = self.get_object()
         db = self.get_db()
+
+        # Admin-account protection: a non-admin staff user (e.g. HR) must not be able to
+        # reset the password of an account that holds an administrator role.
+        from .security_utils import get_user_role_codes
+        from .models_rbac import RoleAssignment
+        _ADMIN_CODES = {'ORG_ADMIN', 'SUPER_ADMIN', 'TENANT_ADMIN'}
+        _actor_roles = {str(r).upper() for r in get_user_role_codes(request)}
+        _target_roles = {
+            str(c).upper() for c in RoleAssignment.objects.using(db)
+            .filter(user=user, is_active=True).values_list('role__code', flat=True)
+        }
+        if (_target_roles & _ADMIN_CODES) and not (_actor_roles & _ADMIN_CODES) and not getattr(request.user, 'is_superuser', False):
+            return Response(
+                {'error': "You do not have permission to reset an administrator's password.",
+                 'detail': "You do not have permission to reset an administrator's password."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         new_password = request.data.get('password') or request.data.get('new_password')
         if not new_password:
             return Response({'error': 'Password is required.', 'detail': 'Password is required.'}, status=status.HTTP_400_BAD_REQUEST)

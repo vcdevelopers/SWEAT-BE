@@ -208,7 +208,7 @@ class BookingViewSet(viewsets.ModelViewSet):
             .filter(user=self.request.user, is_active=True)
             .values_list('role__code', flat=True)
         )
-        staff_roles = {'ORG_ADMIN', 'BRANCH_MANAGER', 'FRONT_DESK', 'TRAINER', 'SALES_REP', 'FINANCE_ADMIN'}
+        staff_roles = {'ORG_ADMIN', 'HR', 'BRANCH_MANAGER', 'FRONT_DESK', 'TRAINER', 'SALES_REP', 'FINANCE_ADMIN'}
         if 'MEMBER' in user_roles and not (user_roles & staff_roles):
             qs = qs.filter(user_profile__user=self.request.user)
 
@@ -333,7 +333,7 @@ class BookingViewSet(viewsets.ModelViewSet):
             .filter(user=request.user, is_active=True)
             .values_list('role__code', flat=True)
         )
-        staff_roles = {'ORG_ADMIN', 'BRANCH_MANAGER', 'FRONT_DESK', 'TRAINER', 'SALES_REP', 'FINANCE_ADMIN'}
+        staff_roles = {'ORG_ADMIN', 'HR', 'BRANCH_MANAGER', 'FRONT_DESK', 'TRAINER', 'SALES_REP', 'FINANCE_ADMIN'}
         is_member_only = 'MEMBER' in user_roles and not (user_roles & staff_roles)
 
         booking_type_param = (request.query_params.get('booking_type') or '').upper()
@@ -616,7 +616,7 @@ class BookingViewSet(viewsets.ModelViewSet):
             .filter(user=request.user, is_active=True)
             .values_list('role__code', flat=True)
         )
-        staff_roles = {'ORG_ADMIN', 'BRANCH_MANAGER', 'FRONT_DESK', 'TRAINER', 'SALES_REP', 'FINANCE_ADMIN'}
+        staff_roles = {'ORG_ADMIN', 'HR', 'BRANCH_MANAGER', 'FRONT_DESK', 'TRAINER', 'SALES_REP', 'FINANCE_ADMIN'}
         is_member_only = 'MEMBER' in user_roles and not (user_roles & staff_roles)
         if is_member_only:
             if str(user_profile.user_id) != str(request.user.id):

@@ -2250,7 +2250,7 @@ class MobileScheduleView(APIView):
             trainer_specialties = []
             trainer_experience = 0.0
 
-            trainer_assignment = occ.trainer_assignments.filter(trainer_role='LEAD').first() or occ.trainer_assignments.first()
+            trainer_assignment = occ.trainer_assignments.filter(status='ASSIGNED', trainer_role='LEAD').first() or occ.trainer_assignments.filter(status='ASSIGNED').first()
             if trainer_assignment and trainer_assignment.trainer_profile:
                 t_prof = trainer_assignment.trainer_profile
                 trainer_bio = t_prof.bio or trainer_bio

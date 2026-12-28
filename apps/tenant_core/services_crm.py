@@ -2182,7 +2182,7 @@ class CRMLeadService:
                 continue
 
             # Trainer info
-            trainer_assignment = occ.trainer_assignments.filter(status='ACTIVE').first() or occ.trainer_assignments.first()
+            trainer_assignment = occ.trainer_assignments.filter(status='ASSIGNED', trainer_role='LEAD').first() or occ.trainer_assignments.filter(status='ASSIGNED').first()
             trainer_id = None
             trainer_name = 'Unassigned'
             if trainer_assignment and trainer_assignment.trainer_profile:
@@ -2461,7 +2461,7 @@ class CRMLeadService:
             scheduled_start = occ.start_at
             scheduled_end = occ.end_at
             if not assigned_trainer:
-                ta = occ.trainer_assignments.filter(status='ACTIVE').first() or occ.trainer_assignments.first()
+                ta = occ.trainer_assignments.filter(status='ASSIGNED', trainer_role='LEAD').first() or occ.trainer_assignments.filter(status='ASSIGNED').first()
                 if ta and ta.trainer_profile:
                     assigned_trainer = ta.trainer_profile
 
@@ -2857,7 +2857,7 @@ class CRMLeadService:
                 raise ValidationError("Trial capacity reached for this session. This trial session is now full. Please select another session.")
 
             assigned_trainer = None
-            ta = new_occ.trainer_assignments.filter(status='ACTIVE').first() or new_occ.trainer_assignments.first()
+            ta = new_occ.trainer_assignments.filter(status='ASSIGNED', trainer_role='LEAD').first() or new_occ.trainer_assignments.filter(status='ASSIGNED').first()
             if ta and ta.trainer_profile:
                 assigned_trainer = ta.trainer_profile
 

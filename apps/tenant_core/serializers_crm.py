@@ -1036,7 +1036,7 @@ class TrialBookingSerializer(serializers.ModelSerializer):
         if not tp:
             occ = self._get_occurrence(obj)
             if occ:
-                ta = occ.trainer_assignments.filter(status='ACTIVE').first() or occ.trainer_assignments.first()
+                ta = occ.trainer_assignments.filter(status='ASSIGNED', trainer_role='LEAD').first() or occ.trainer_assignments.filter(status='ASSIGNED').first()
                 if ta and ta.trainer_profile:
                     tp = ta.trainer_profile
         if not tp:

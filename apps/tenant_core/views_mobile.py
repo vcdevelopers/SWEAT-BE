@@ -125,6 +125,32 @@ def _is_megapack_restricted(program, home_allocated_units):
     return home > thr
 
 
+_APP_TRIAL_DISABLED_CACHE = {}
+
+
+def _app_trial_disabled_program_ids(alias, organization_id=None):
+    """Program ids whose FREE TRIAL is hidden/blocked in the MEMBER APP ONLY. CRM / front-desk can
+    still book a trial for these programs (class trial_capacity is left unchanged). Matched by program
+    name (case-insensitive); overridable via settings.APP_TRIAL_DISABLED_PROGRAMS. Default: Recovery.
+    Cached per db-alias for 60s."""
+    import time as _t
+    from django.conf import settings as _dj
+    names = getattr(_dj, 'APP_TRIAL_DISABLED_PROGRAMS', ['SWEAT RECOVERY'])
+    if not names:
+        return set()
+    hit = _APP_TRIAL_DISABLED_CACHE.get(alias)
+    if hit and _t.monotonic() - hit[0] < 60:
+        return set(hit[1])
+    from .models_catalog import Program as _P
+    from django.db.models import Q as _Q
+    q = _Q()
+    for nm in names:
+        q |= _Q(name__iexact=str(nm).strip())
+    pids = set(_P.objects.using(alias).filter(q).values_list('id', flat=True))
+    _APP_TRIAL_DISABLED_CACHE[alias] = (_t.monotonic(), frozenset(pids))
+    return pids
+
+
 def _membership_is_megapack_restricted(membership, alias):
     """Resolve the restriction for a Membership (queries its entitlements, de-duped by type
     like _primary_entitlements so migration duplicates are not double-counted)."""
@@ -918,7 +944,7 @@ def _process_social_login(request, email, first_name, last_name, avatar_url, pro
         # trial-enabled program hasn't been tried yet (one Pilates + one Bootcamp, etc.).
         from .services_bookings import trialed_program_ids, trial_enabled_program_ids
         _trialed_pids = trialed_program_ids(alias, user_profile=profile, email=email, phone=user.phone)
-        _trial_programs = trial_enabled_program_ids(alias, user.organization_id)
+        _trial_programs = trial_enabled_program_ids(alias, user.organization_id) - _app_trial_disabled_program_ids(alias)
         from .services_bookings import member_program_ids
         can_book_any_trial = bool(_trial_programs - _trialed_pids - member_program_ids(alias, profile))
 
@@ -1232,7 +1258,7 @@ class MobileMeView(APIView):
         # (so the app keeps offering a free trial while an un-tried program remains).
         from .services_bookings import trialed_program_ids, trial_enabled_program_ids, member_program_ids
         _trialed_pids = trialed_program_ids(alias, user_profile=profile, email=user.email, phone=user.phone)
-        _trial_programs = trial_enabled_program_ids(alias, user.organization_id)
+        _trial_programs = trial_enabled_program_ids(alias, user.organization_id) - _app_trial_disabled_program_ids(alias)
         # A free trial is "redeemed"/unavailable once every trial-enabled program is either already
         # tried OR covered by a membership the person holds (an Elite/credit-wallet pack covers all
         # programs). Without subtracting member_program_ids, an Elite member was wrongly offered a
@@ -2024,6 +2050,8 @@ class MobileScheduleView(APIView):
             except Exception:
                 logger.warning('trial_block_reasons failed in schedule', exc_info=True)
                 _my_trial_blocks = {}
+        # Programs whose trial is disabled in the app only (CRM can still book). e.g. Recovery.
+        _app_trial_disabled = _app_trial_disabled_program_ids(alias)
         is_trial_filter = (
             'trials/available-slots' in request.path
             or request.query_params.get('for_trial', '').lower() in ('true', '1', 'yes')
@@ -2157,7 +2185,7 @@ class MobileScheduleView(APIView):
             )
             allow_trial = effective_trial_cap > 0
             trial_available_seats = max(0, min(available_seats, effective_trial_cap - total_trial_booked)) if allow_trial else 0
-            is_trial_available = allow_trial and (not is_full) and (trial_available_seats > 0)
+            is_trial_available = allow_trial and (not is_full) and (trial_available_seats > 0) and not (template and template.program_id in _app_trial_disabled)
 
             if occ.status in ('CANCELLED', 'DEACTIVATED'):
                 continue
@@ -2669,6 +2697,15 @@ class MobileClaimFreeTrialView(APIView):
             return Response({
                 'detail': 'Trial bookings are not enabled for this session.',
                 'code': 'TRIAL_NOT_PERMITTED',
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        # App-only trial block (e.g. Recovery): capacity stays intact so CRM/front-desk can still
+        # book a trial, but the member app cannot. Mirrors is_trial_available in the schedule.
+        _tmpl = occurrence.class_template
+        if _tmpl and _tmpl.program_id in _app_trial_disabled_program_ids(alias):
+            return Response({
+                'detail': 'Free trials for this program are not available in the app. Please contact the studio.',
+                'code': 'TRIAL_NOT_AVAILABLE_IN_APP',
             }, status=status.HTTP_400_BAD_REQUEST)
 
         # Check total capacity

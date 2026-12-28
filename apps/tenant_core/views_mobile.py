@@ -940,13 +940,13 @@ def _process_social_login(request, email, first_name, last_name, avatar_url, pro
         has_active_membership = Membership.objects.using(alias).filter(
             user_profile=profile, status='ACTIVE', end_date__gte=timezone.now().date()
         ).exists()
-        # Per-program trials: the member can still book a trial as long as at least one
-        # trial-enabled program hasn't been tried yet (one Pilates + one Bootcamp, etc.).
+        # One-free-trial-total (app): the member may book a single trial across ALL programs,
+        # so once any trial has been used, no further trial is offered in any program.
         from .services_bookings import trialed_program_ids, trial_enabled_program_ids
         _trialed_pids = trialed_program_ids(alias, user_profile=profile, email=email, phone=user.phone)
         _trial_programs = trial_enabled_program_ids(alias, user.organization_id) - _app_trial_disabled_program_ids(alias)
         from .services_bookings import member_program_ids
-        can_book_any_trial = bool(_trial_programs - _trialed_pids - member_program_ids(alias, profile))
+        can_book_any_trial = (not _trialed_pids) and bool(_trial_programs - member_program_ids(alias, profile))
 
         return Response({
             'access': str(tokens.access_token),
@@ -1263,14 +1263,18 @@ class MobileMeView(APIView):
         # tried OR covered by a membership the person holds (an Elite/credit-wallet pack covers all
         # programs). Without subtracting member_program_ids, an Elite member was wrongly offered a
         # trial instead of booking a session. Mirrors MobileLoginView's can_book_any_trial.
-        has_trial = not bool(_trial_programs - _trialed_pids - member_program_ids(alias, profile))
+        # One-free-trial-total (app): "redeemed" once any trial has been used, or every
+        # trial-enabled program is already covered by a membership the person holds.
+        has_trial = bool(_trialed_pids) or not bool(_trial_programs - member_program_ids(alias, profile))
         # Per-program trial status so the app can show which programs still have a free trial.
         from .services_bookings import trial_block_reasons
         from .models_catalog import Program as _Program
         _blocked = trial_block_reasons(alias, user_profile=profile, email=user.email, phone=user.phone)
+        _used_any_trial = any(r == 'TRIAL_ALREADY_USED' for r in _blocked.values())
         trial_programs = [
             {'program_id': str(pg.id), 'program_name': pg.name,
-             'trial_available': pg.id not in _blocked, 'reason': _blocked.get(pg.id)}
+             'trial_available': (pg.id not in _blocked) and not _used_any_trial,
+             'reason': _blocked.get(pg.id) or ('TRIAL_ALREADY_USED' if _used_any_trial else None)}
             for pg in _Program.objects.using(alias).filter(id__in=_trial_programs).order_by('name')
         ]
 
@@ -2050,6 +2054,8 @@ class MobileScheduleView(APIView):
             except Exception:
                 logger.warning('trial_block_reasons failed in schedule', exc_info=True)
                 _my_trial_blocks = {}
+        # One-free-trial-total (app): once any trial has been used, every program's trial is off.
+        _used_any_trial = any(r == 'TRIAL_ALREADY_USED' for r in _my_trial_blocks.values())
         # Programs whose trial is disabled in the app only (CRM can still book). e.g. Recovery.
         _app_trial_disabled = _app_trial_disabled_program_ids(alias)
         is_trial_filter = (
@@ -2445,8 +2451,8 @@ class MobileScheduleView(APIView):
                 'is_in_progress': is_in_progress,
                 'is_trial_available': is_trial_available,
                 'available_trial_seats': trial_available_seats,
-                'can_book_trial_for_me': bool(is_trial_available and not (template and template.program_id in _my_trial_blocks)),
-                'trial_block_reason': (_my_trial_blocks.get(template.program_id) if template and template.program_id else None),
+                'can_book_trial_for_me': bool(is_trial_available and not _used_any_trial and not (template and template.program_id in _my_trial_blocks)),
+                'trial_block_reason': (_my_trial_blocks.get(template.program_id) if template and template.program_id and template.program_id in _my_trial_blocks else ('TRIAL_ALREADY_USED' if _used_any_trial else None)),
                 'user_booking': user_booking,
                 'is_included_in_plan': is_included,
                 'ineligible_reason': ineligible_reason,
@@ -2639,15 +2645,16 @@ class MobileClaimFreeTrialView(APIView):
         except ClassOccurrence.DoesNotExist:
             return Response({'detail': 'Class slot not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        # Per-program 1-free-trial policy: a prior trial only blocks the SAME program,
-        # so a member can take one Pilates trial AND one Bootcamp trial (etc.).
+        # One-free-trial-total policy (app): a single free trial is allowed across ALL
+        # programs, so once the member has taken any trial (e.g. Pilates) every other
+        # program's trial (e.g. Bootcamp) is blocked too. CRM is unaffected (per-program).
         from .services_bookings import program_id_for_occurrence, trialed_program_ids
         _prog_id = program_id_for_occurrence(occurrence)
         _trialed_pids = trialed_program_ids(alias, user_profile=profile, email=user.email, phone=user.phone)
-        if _prog_id in _trialed_pids:
+        if _trialed_pids:
             return Response(
                 {
-                    'detail': 'You have already redeemed your free trial for this program. Please select a session pack to book this class.',
+                    'detail': 'You have already redeemed your free trial. Please select a session pack to book this class.',
                     'code': 'TRIAL_ALREADY_USED',
                 },
                 status=status.HTTP_400_BAD_REQUEST,

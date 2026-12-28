@@ -3273,7 +3273,7 @@ class MobileMyBookingsView(APIView):
                 'duration_minutes': template.default_duration_minutes if template else 50,
                 'trainer_name': trainer_name,
                 'booked_at': b.booked_at.isoformat() if b.booked_at else None,
-                'can_reschedule': (b.status in ['CONFIRMED', 'RESERVED', 'BOOKED']) and not is_past_reschedule_cutoff,
+                'can_reschedule': ((b.booking_type or '').upper() == 'TRIAL') and (b.status in ['CONFIRMED', 'RESERVED', 'BOOKED']) and not is_past_reschedule_cutoff,
                 'can_cancel': (b.status in ['CONFIRMED', 'RESERVED']),
                 'cancellation_cutoff_hours': cutoff_hours,
                 'rescheduling_cutoff_hours': reschedule_cutoff_hours,
@@ -3549,6 +3549,12 @@ class MobileRescheduleBookingView(APIView):
 
         if booking.status in ['CANCELLED', 'COMPLETED', 'NO_SHOW']:
             return Response({'detail': f'Booking is already {booking.status.lower()} and cannot be rescheduled.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Reschedule is permitted for TRIAL bookings only (management directive 2026-12-28).
+        # Actual member sessions cannot be rescheduled from the app; mirrors the can_reschedule
+        # flag in my-bookings so a direct API call cannot bypass the hidden button.
+        if (booking.booking_type or '').upper() != 'TRIAL':
+            return Response({'detail': 'Only trial bookings can be rescheduled.'}, status=status.HTTP_400_BAD_REQUEST)
 
         to_occurrence_id = request.data.get('to_occurrence_id') or request.data.get('new_occurrence_id')
         if not to_occurrence_id:

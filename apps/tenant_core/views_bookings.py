@@ -434,6 +434,23 @@ class BookingViewSet(viewsets.ModelViewSet):
 
             trial_list = list(trial_qs.order_by('-created_at')[:50])
             occ_ids = [t.class_occurrence_id for t in trial_list if t.class_occurrence_id]
+
+            # De-dupe: an app/member-booked trial is written to BOTH Booking(type=TRIAL)
+            # and TrialBooking for the same (user_profile, occurrence). The member Booking
+            # row is already serialized into `results`, so skip the matching TrialBooking
+            # here to avoid the same person appearing twice on the class roster.
+            _trial_dup_pairs = set()
+            if occ_ids:
+                from .models_bookings import Booking as _Booking
+                for _up_id, _occ_id in (
+                    _Booking.objects.using(alias)
+                    .filter(occurrence_id__in=occ_ids, booking_type='TRIAL')
+                    .exclude(status__in=['CANCELLED', 'LATE_CANCELLED'])
+                    .values_list('user_profile_id', 'occurrence_id')
+                ):
+                    if _up_id:
+                        _trial_dup_pairs.add((str(_up_id), str(_occ_id)))
+
             occ_map = {}
             if occ_ids:
                 for occ in ClassOccurrence.objects.using(alias).filter(id__in=occ_ids).select_related('class_template', 'class_template__program'):
@@ -449,6 +466,9 @@ class BookingViewSet(viewsets.ModelViewSet):
                     }
 
             for t in trial_list:
+                # Skip trials already shown as a member Booking(type=TRIAL) row (same user+occurrence).
+                if t.user_profile_id and (str(t.user_profile_id), str(t.class_occurrence_id)) in _trial_dup_pairs:
+                    continue
                 occ_info = occ_map.get(t.class_occurrence_id, {})
                 title = occ_info.get('title')
                 if search and title and search.lower() not in title.lower() and not (

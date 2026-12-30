@@ -884,6 +884,7 @@ class TrialBookingSerializer(serializers.ModelSerializer):
     converted_amount_paid = serializers.SerializerMethodField()
     converted_package_display = serializers.SerializerMethodField()
     payment_mode = serializers.SerializerMethodField()
+    payment_date = serializers.SerializerMethodField()
 
     class Meta:
         model = TrialBooking
@@ -1030,6 +1031,9 @@ class TrialBookingSerializer(serializers.ModelSerializer):
 
     def get_payment_mode(self, obj: TrialBooking) -> Optional[str]:
         return self._get_enrichment(obj).get('payment_mode')
+
+    def get_payment_date(self, obj: TrialBooking) -> Optional[str]:
+        return self._get_enrichment(obj).get('payment_date')
 
     def get_trainer_name(self, obj):
         tp = obj.assigned_trainer_profile

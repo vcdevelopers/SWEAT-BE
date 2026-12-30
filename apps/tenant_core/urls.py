@@ -395,6 +395,7 @@ from .views_invoice import WebOrderInvoiceView, WebInvoiceRenderView
 
 urlpatterns = [
     path('members/<uuid:pk>/renewal-remark/', MemberViewSet.as_view({'post': 'renewal_remark', 'patch': 'renewal_remark'}), name='member-renewal-remark'),
+    path('members/<uuid:pk>/billing/', MemberViewSet.as_view({'get': 'billing', 'post': 'billing', 'patch': 'billing'}), name='member-billing'),
     path('members/<uuid:pk>/renewal-followup/', MemberViewSet.as_view({'post': 'renewal_followup', 'patch': 'renewal_followup'}), name='member-renewal-followup'),
     path('database-health/', TenantDatabaseHealthView.as_view(), name='tenant-database-health'),
     path('verify-access/', VerifyAccessView.as_view(), name='verify-access'),

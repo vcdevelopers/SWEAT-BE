@@ -3219,6 +3219,44 @@ class MemberViewSet(viewsets.ViewSet):
             'renewal_remark_updated_at': profile.renewal_remark_updated_at.isoformat(),
         }, status=status.HTTP_200_OK)
 
+    @action(detail=True, methods=['get', 'post', 'patch'], url_path='billing')
+    def billing(self, request, pk=None):
+        """Get or set a member's billing details (GSTIN / billing name / PAN) for GST tax invoices.
+        Stored on UserProfile.address_json['billing']; the invoice generator reads it automatically,
+        so once set it flows onto every bill (purchase, extension, renewal, reactivation, ...)."""
+        alias = _get_db(request)
+        org = _get_org(request)
+        profile = self.get_member_profile(alias, org, pk)
+        if not profile:
+            return Response({'detail': 'Member not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        aj = dict(profile.address_json or {})
+        billing = dict(aj.get('billing') or {})
+
+        if request.method in ('POST', 'PATCH'):
+            def _clean(v, n, upper=False):
+                if v is None:
+                    return None
+                s = str(v).strip()[:n]
+                return s.upper() if upper else s
+            if 'gstin' in request.data:
+                billing['gstin'] = _clean(request.data.get('gstin'), 20, upper=True)
+            if 'billing_name' in request.data:
+                billing['billing_name'] = _clean(request.data.get('billing_name'), 200)
+            if 'pan' in request.data:
+                billing['pan'] = _clean(request.data.get('pan'), 20, upper=True)
+            billing = {k: v for k, v in billing.items() if v}  # drop blanks
+            aj['billing'] = billing
+            profile.address_json = aj
+            profile.save(using=alias, update_fields=['address_json', 'updated_at'])
+
+        return Response({
+            'id': str(profile.id),
+            'gstin': billing.get('gstin', ''),
+            'billing_name': billing.get('billing_name', ''),
+            'pan': billing.get('pan', ''),
+        }, status=status.HTTP_200_OK)
+
     @action(detail=True, methods=['post', 'patch'], url_path='renewal-followup')
     def renewal_followup(self, request, pk=None):
         """Set/clear renewal follow-up date and/or claim renewal ownership."""

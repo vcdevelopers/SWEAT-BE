@@ -111,6 +111,10 @@ class CommerceService:
                 'total_amount': line_total,
             })
 
+        # Complimentary (free) memberships — a priced pack discounted to zero — are admin-only.
+        from .security_utils import assert_can_give_complimentary
+        assert_can_give_complimentary(created_by or sold_by, subtotal, total_amount, db_alias=alias)
+
         order = Order(
             order_number=order_number,
             branch=branch,

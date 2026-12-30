@@ -1390,9 +1390,15 @@ class BookingWaitlistAttendanceService:
             mem_prog_id = str(mem_prog.id) if mem_prog else None
             mem_prog_name = str(getattr(mem_prog, 'name', '')).strip().lower() if mem_prog else ''
 
-            # Check remaining sessions in home or cross pool
-            session_ent = next((e for e in active_ents if e.entitlement_type in ['HOME_BRANCH_SESSION', 'CROSS_BRANCH_SESSION', 'CROSS_BRANCH', 'CLASS_SESSION']), None)
-            has_sessions = bool(session_ent and (session_ent.is_unlimited or (session_ent.remaining_units is not None and session_ent.remaining_units > 0) or (session_ent.allocated_units and session_ent.allocated_units > (session_ent.consumed_units or 0))))
+            # Check remaining sessions. Every booking consumes a BASE home session (a cross-branch
+            # booking dual-deducts 1 passport + 1 home), so a pack with 0 home sessions is unbookable
+            # even if it still holds leftover passport/cross credits. Count ONLY the base home pool
+            # here; the passport pool is validated separately below for cross-branch occurrences.
+            base_session_ents = [e for e in active_ents if e.entitlement_type in ['HOME_BRANCH_SESSION', 'CLASS_SESSION']]
+            has_sessions = any(
+                (e.is_unlimited or (e.remaining_units is not None and e.remaining_units > 0) or (e.allocated_units and e.allocated_units > (e.consumed_units or 0)))
+                for e in base_session_ents
+            )
 
             is_cat_match = is_matching_program_category(mem_cat, occ_category, mem_prog, occ_program)
             is_cross_occ = bool(mem.home_branch_id and getattr(occurrence, 'branch_id', None) and occurrence.branch_id != mem.home_branch_id)

@@ -64,6 +64,8 @@ def get_user_role_codes(request, user=None) -> Set[str]:
 # Roles permitted to accept/record CASH payments. Cash is admin-only (hard block)
 # per business decision 2026-12-15 — sales reps / trainers must hand cash to an admin.
 CASH_ACCEPT_ROLE_CODES: frozenset = frozenset({'ORG_ADMIN', 'SUPER_ADMIN', 'TENANT_ADMIN'})
+# Only these roles may give a complimentary (free) membership (a priced pack discounted to zero).
+COMP_ACCEPT_ROLE_CODES: frozenset = frozenset({'ORG_ADMIN', 'SUPER_ADMIN', 'TENANT_ADMIN'})
 
 
 # Human-friendly labels for staff roles, shown on payment cards etc.
@@ -164,6 +166,54 @@ def assert_can_accept_cash(request, provider=None, payment_method=None, user=Non
     )
     raise PermissionDenied(
         'Cash payments can only be recorded by an admin. Please ask an admin to record this cash payment.'
+    )
+
+
+def assert_can_give_complimentary(user, subtotal, total, request=None, db_alias=None) -> None:
+    """Hard-block: only admins may give a complimentary (free) membership.
+
+    A "complimentary" order is a priced pack (subtotal > 0) whose total has been discounted
+    all the way to zero. No-op for normal paid orders, and for genuinely free (zero-price)
+    packages. Raises DRF PermissionDenied for non-admin staff.
+    """
+    from decimal import Decimal
+    try:
+        sub = Decimal(str(subtotal or 0))
+        tot = Decimal(str(total or 0))
+    except Exception:
+        return
+    if sub <= 0 or tot > 0:
+        return  # normal paid order, or a genuinely free (0-price) package — not a comp
+    if user is None:
+        return  # system / member-app context (staff flows always pass the actor)
+    if getattr(user, 'is_superuser', False):
+        return
+    roles = set()
+    try:
+        if request is not None:
+            roles = get_user_role_codes(request, user=user)
+    except Exception:
+        roles = set()
+    if not roles:
+        try:
+            from .models_rbac import RoleAssignment
+            a = db_alias or _resolve_db_alias(request=request, user=user)
+            roles = set(
+                RoleAssignment.objects.using(a)
+                .filter(user=user, is_active=True)
+                .values_list('role__code', flat=True)
+            )
+        except Exception:
+            roles = set()
+    if roles & COMP_ACCEPT_ROLE_CODES:
+        return
+    from rest_framework.exceptions import PermissionDenied
+    logger.warning(
+        'Complimentary (free) order blocked for non-admin user=%s roles=%s',
+        getattr(user, 'id', None), sorted(roles),
+    )
+    raise PermissionDenied(
+        'Complimentary (free) memberships can only be given by an admin. Please ask an admin to approve this.'
     )
 
 

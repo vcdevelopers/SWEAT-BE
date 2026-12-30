@@ -1248,3 +1248,163 @@ class CRMPhase4TrialManagementTests(TestCase):
         self.assertEqual(up_row['booking_through'], 'Voice Agent')
         self.assertIsNone(up_row['attendance_status'])
         self.assertIsNone(up_row['conversion_status'])
+
+    def test_43_trial_booking_user_profile_fallback_and_zero_trial_dropped(self):
+        """43. Fallback to UserProfile paid Membership when LeadConversion is absent; ₹0 trial-only leads show DROPPED."""
+        from decimal import Decimal
+        from datetime import date
+        from apps.tenant_core.models_catalog import (
+            ProgramCategory, Program, Package, PackageVersion, PackageEntitlementDefinition,
+        )
+        from apps.tenant_core.models_commerce import Order, PaymentTransaction
+        from apps.tenant_core.models_crm import UserProfile
+        from apps.tenant_core.models_memberships import Membership
+
+        cat = ProgramCategory.objects.using('tenant_test').create(
+            organization=self.org_a, code='STRENGTH43', name='Strength 43'
+        )
+        prog = Program.objects.using('tenant_test').create(
+            organization=self.org_a, category=cat, code='ELITE43', name='Elite Program'
+        )
+        paid_pkg = Package.objects.using('tenant_test').create(
+            organization=self.org_a, program=prog, code='ELITE_300', name='Elite 300'
+        )
+        paid_pv = PackageVersion.objects.using('tenant_test').create(
+            package=paid_pkg,
+            version_number=1,
+            name_snapshot='Elite 300',
+            duration_value=12,
+            duration_unit='MONTH',
+            total_days=365,
+            effective_from=timezone.now(),
+            status='ACTIVE',
+            created_by_user=self.user_admin,
+        )
+        PackageEntitlementDefinition.objects.using('tenant_test').create(
+            package_version=paid_pv,
+            entitlement_type='CLASS_SESSION',
+            allocated_units=Decimal('300.00'),
+            status='ACTIVE',
+        )
+
+        trial_pkg = Package.objects.using('tenant_test').create(
+            organization=self.org_a, program=prog, code='TRIAL_0', name='Trial session'
+        )
+        trial_pv = PackageVersion.objects.using('tenant_test').create(
+            package=trial_pkg,
+            version_number=1,
+            name_snapshot='Trial session',
+            duration_value=1,
+            duration_unit='DAY',
+            total_days=1,
+            is_trial=True,
+            effective_from=timezone.now(),
+            status='ACTIVE',
+            created_by_user=self.user_admin,
+        )
+
+        # Case A: Returning/migrated member with paid Membership + Order on UserProfile, no LeadConversion
+        uprof_paid = UserProfile.objects.using('tenant_test').create(
+            user=self.user_admin,
+            member_number='MEM-FALLBACK-01',
+        )
+        paid_order = Order.objects.using('tenant_test').create(
+            order_number='ORD-FALLBACK-01',
+            lead=self.lead_a1,
+            user_profile=uprof_paid,
+            branch=self.branch_a1,
+            subtotal=Decimal('53999.40'),
+            total_amount=Decimal('53999.40'),
+            status='PAID',
+        )
+        PaymentTransaction.objects.using('tenant_test').create(
+            order=paid_order,
+            user_profile=uprof_paid,
+            provider='CASH',
+            payment_method='CASH - offline',
+            amount=Decimal('53999.40'),
+            status='SUCCESS',
+            paid_at=timezone.now(),
+        )
+        Membership.objects.using('tenant_test').create(
+            user_profile=uprof_paid,
+            program=prog,
+            package=paid_pkg,
+            package_version=paid_pv,
+            source_order=paid_order,
+            purchase_branch=self.branch_a1,
+            home_branch=self.branch_a1,
+            membership_number='MS-FALLBACK-01',
+            start_date=date.today(),
+            end_date=date.today() + timedelta(days=365),
+            status='ACTIVE',
+        )
+        self.lead_a1.current_status = 'CONVERTED'
+        self.lead_a1.converted_user_profile = uprof_paid
+        self.lead_a1.save(using='tenant_test', update_fields=['current_status', 'converted_user_profile'])
+
+        trial_paid = self._create_trial(
+            branch=self.branch_a1,
+            lead=self.lead_a1,
+            occurrence=self.occurrence_a1,
+            status='CONFIRMED',
+            booking_source='FRONT_DESK',
+            created_by_user=self.user_admin,
+        )
+
+        # Case B: Legacy lead with only ₹0 trial pass, no paid membership -> should show DROPPED
+        uprof_zero = UserProfile.objects.using('tenant_test').create(
+            user=self.user_readonly,
+            member_number='MEM-ZERO-01',
+        )
+        zero_order = Order.objects.using('tenant_test').create(
+            order_number='ORD-ZERO-01',
+            lead=self.lead_a2,
+            user_profile=uprof_zero,
+            branch=self.branch_a1,
+            subtotal=Decimal('0.00'),
+            total_amount=Decimal('0.00'),
+            status='PAID',
+        )
+        Membership.objects.using('tenant_test').create(
+            user_profile=uprof_zero,
+            program=prog,
+            package=trial_pkg,
+            package_version=trial_pv,
+            source_order=zero_order,
+            purchase_branch=self.branch_a1,
+            home_branch=self.branch_a1,
+            membership_number='MS-ZERO-01',
+            start_date=date.today(),
+            end_date=date.today() + timedelta(days=1),
+            status='EXPIRED',
+        )
+        self.lead_a2.current_status = 'CONVERTED'
+        self.lead_a2.converted_user_profile = uprof_zero
+        self.lead_a2.save(using='tenant_test', update_fields=['current_status', 'converted_user_profile'])
+
+        trial_zero = self._create_trial(
+            branch=self.branch_a1,
+            lead=self.lead_a2,
+            occurrence=self.occurrence_a1,
+            status='CANCELLED',
+            booking_source='MOBILE_APP',
+            created_by_user=None,
+        )
+
+        resp = self.client.get('/api/v1/tenant/trial-bookings/', **self.auth_headers(self.token_admin, self.branch_a1))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        results = resp.data['results'] if isinstance(resp.data, dict) and 'results' in resp.data else resp.data
+        by_id = {str(item['id']): item for item in results}
+
+        paid_row = by_id[str(trial_paid.id)]
+        self.assertEqual(paid_row['conversion_status'], 'CONVERTED')
+        self.assertEqual(paid_row['converted_package_display'], 'Elite 300 - 53999.4')
+        self.assertEqual(paid_row['payment_mode'], 'Cash')
+        self.assertIsNotNone(paid_row['payment_date'])
+
+        zero_row = by_id[str(trial_zero.id)]
+        self.assertEqual(zero_row['conversion_status'], 'DROPPED')
+        self.assertIsNone(zero_row['converted_package_display'])
+        self.assertIsNone(zero_row['payment_mode'])
+        self.assertIsNone(zero_row['payment_date'])

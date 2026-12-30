@@ -28,9 +28,16 @@ _ENTITLEMENT_PRIORITY = (
 
 _PAYMENT_LABEL_MAP = {
     "CASH": "Cash",
+    "CASH - OFFLINE": "Cash",
     "UPI": "UPI",
+    "UPI PAYMENT": "UPI",
+    "GPAY": "UPI",
+    "PHONEPE": "UPI",
+    "PAYTM": "UPI",
     "RAZORPAY": "Razorpay",
     "CARD": "Card",
+    "DEBIT CARD": "Card",
+    "CREDIT CARD": "Card",
     "ICICI_POS": "Card",
     "BANK_TRANSFER": "Bank Transfer",
     "STRIPE": "Stripe",
@@ -115,6 +122,18 @@ def _format_payment_mode(txns: list[PaymentTransaction]) -> str | None:
     return ", ".join(labels) if labels else None
 
 
+def _resolve_payment_date(
+    txns: list[PaymentTransaction], order: Order | None = None
+) -> str | None:
+    for txn in txns:
+        dt = getattr(txn, "paid_at", None) or getattr(txn, "created_at", None)
+        if dt:
+            return dt.isoformat()
+    if order and getattr(order, "created_at", None):
+        return order.created_at.isoformat()
+    return None
+
+
 def _pick_session_count(entitlements: list[PackageEntitlementDefinition]) -> str | None:
     if not entitlements:
         return None
@@ -132,6 +151,34 @@ def _pick_session_count(entitlements: list[PackageEntitlementDefinition]) -> str
         if ent.allocated_units > Decimal(0):
             return _format_plain_amount(ent.allocated_units)
     return None
+
+
+def _is_paid_non_trial_membership(
+    mem: Membership,
+    orders_by_id: dict[Any, Order],
+    txns_by_order: dict[Any, list[PaymentTransaction]],
+) -> bool:
+    pv = getattr(mem, "package_version", None)
+    if pv and (
+        getattr(pv, "is_trial", False)
+        or getattr(pv, "is_trial_package", False)
+        or getattr(pv, "only_for_trial", False)
+    ):
+        return False
+    pkg_name = (getattr(getattr(mem, "package", None), "name", None) or "").lower()
+    if "trial" in pkg_name:
+        return False
+
+    order_id = mem.source_order_id
+    if not order_id:
+        return False
+    txns = txns_by_order.get(order_id, [])
+    if any(t.amount and t.amount > Decimal("0.00") for t in txns):
+        return True
+    ord_obj = orders_by_id.get(order_id)
+    return bool(
+        ord_obj and ord_obj.status == "PAID" and ord_obj.total_amount > Decimal("0.00")
+    )
 
 
 def build_trial_enrichment_map(
@@ -153,15 +200,34 @@ def build_trial_enrichment_map(
             if conv.lead_id not in conv_by_lead:
                 conv_by_lead[conv.lead_id] = conv
 
+    uprof_ids = set()
+    for t in trial_list:
+        if t.user_profile_id:
+            uprof_ids.add(t.user_profile_id)
+        elif t.lead and getattr(t.lead, "converted_user_profile_id", None):
+            uprof_ids.add(t.lead.converted_user_profile_id)
+
     membership_ids = {c.membership_id for c in conv_by_lead.values() if c.membership_id}
     memberships_by_id: dict[Any, Membership] = {}
-    if membership_ids:
+    memberships_by_uprof: dict[Any, list[Membership]] = {}
+
+    if membership_ids or uprof_ids:
+        from django.db.models import Q
+
+        mem_q = Q()
+        if membership_ids:
+            mem_q |= Q(id__in=membership_ids)
+        if uprof_ids:
+            mem_q |= Q(user_profile_id__in=uprof_ids)
         for mem in (
             Membership.objects.using(db_alias)
-            .filter(id__in=membership_ids)
+            .filter(mem_q)
             .select_related("package", "package_version")
+            .order_by("-created_at")
         ):
             memberships_by_id[mem.id] = mem
+            if mem.user_profile_id:
+                memberships_by_uprof.setdefault(mem.user_profile_id, []).append(mem)
 
     order_ids = set()
     pv_ids = set()
@@ -170,12 +236,11 @@ def build_trial_enrichment_map(
             order_ids.add(conv.order_id)
         if conv.package_version_id:
             pv_ids.add(conv.package_version_id)
-        if conv.membership_id and conv.membership_id in memberships_by_id:
-            mem = memberships_by_id[conv.membership_id]
-            if mem.source_order_id:
-                order_ids.add(mem.source_order_id)
-            if mem.package_version_id:
-                pv_ids.add(mem.package_version_id)
+    for mem in memberships_by_id.values():
+        if mem.source_order_id:
+            order_ids.add(mem.source_order_id)
+        if mem.package_version_id:
+            pv_ids.add(mem.package_version_id)
 
     orders_by_id: dict[Any, Order] = {}
     order_items_by_order: dict[Any, OrderItem] = {}
@@ -221,13 +286,22 @@ def build_trial_enrichment_map(
     result: dict[str, dict[str, Any]] = {}
     for trial in trial_list:
         conv = conv_by_lead.get(trial.lead_id)
-        lead_status = (getattr(trial.lead, "current_status", None) or "").upper()
-        is_converted = bool(conv) or lead_status in (
-            "CONVERTED",
-            "DEAL_DONE",
-            "SUBSCRIBED",
+        uprof_id = trial.user_profile_id or (
+            getattr(trial.lead, "converted_user_profile_id", None)
+            if trial.lead
+            else None
         )
 
+        # Fallback: when LeadConversion is absent (e.g. migrated/existing member),
+        # resolve latest paid non-trial Membership on the member's UserProfile.
+        fallback_mem: Membership | None = None
+        if not conv and uprof_id:
+            for cand_mem in memberships_by_uprof.get(uprof_id, []):
+                if _is_paid_non_trial_membership(cand_mem, orders_by_id, txns_by_order):
+                    fallback_mem = cand_mem
+                    break
+
+        is_converted = bool(conv) or bool(fallback_mem)
         trial_status = (getattr(trial, "status", None) or "").upper()
         if is_converted:
             conversion_status: str | None = "CONVERTED"
@@ -241,21 +315,24 @@ def build_trial_enrichment_map(
         amount_str: str | None = None
         package_display: str | None = None
         payment_mode: str | None = None
+        payment_date: str | None = None
 
-        if conversion_status == "CONVERTED" and conv:
+        if conversion_status == "CONVERTED":
             mem = (
                 memberships_by_id.get(conv.membership_id)
-                if conv.membership_id
-                else None
+                if (conv and conv.membership_id)
+                else fallback_mem
             )
-            resolved_order_id = conv.order_id or (mem.source_order_id if mem else None)
+            resolved_order_id = (conv.order_id if conv else None) or (
+                mem.source_order_id if mem else None
+            )
             order_item = (
                 order_items_by_order.get(resolved_order_id)
                 if resolved_order_id
                 else None
             )
             resolved_pv_id = (
-                conv.package_version_id
+                (conv.package_version_id if conv else None)
                 or (mem.package_version_id if mem else None)
                 or (order_item.package_version_id if order_item else None)
             )
@@ -280,14 +357,15 @@ def build_trial_enrichment_map(
                 )
 
             txns = txns_by_order.get(resolved_order_id, []) if resolved_order_id else []
+            ord_obj = orders_by_id.get(resolved_order_id) if resolved_order_id else None
             if txns:
                 total_paid = sum((t.amount for t in txns), Decimal("0.00"))
                 amount_str = _format_plain_amount(total_paid)
                 payment_mode = _format_payment_mode(txns)
-            elif resolved_order_id and resolved_order_id in orders_by_id:
-                ord_obj = orders_by_id[resolved_order_id]
-                if ord_obj.status == "PAID":
-                    amount_str = _format_plain_amount(ord_obj.total_amount)
+                payment_date = _resolve_payment_date(txns, ord_obj)
+            elif ord_obj and ord_obj.status == "PAID":
+                amount_str = _format_plain_amount(ord_obj.total_amount)
+                payment_date = _resolve_payment_date([], ord_obj)
 
             if pkg_name:
                 full_pkg_label = pkg_name.strip()
@@ -308,6 +386,7 @@ def build_trial_enrichment_map(
             "converted_amount_paid": amount_str,
             "converted_package_display": package_display,
             "payment_mode": payment_mode,
+            "payment_date": payment_date,
         }
 
     return result

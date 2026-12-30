@@ -12,7 +12,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
 from rest_framework import status
 
-from .models_commerce import MemberInvoice, OrderItem
+from .models_commerce import MemberInvoice, OrderItem, PaymentTransaction
 from .models_memberships import Membership, MembershipEntitlement
 from .views_mobile import _resolve_mobile_tenant_and_db, _get_or_create_user_profile
 from .context import get_tenant_db_alias, set_tenant_db_alias
@@ -181,12 +181,118 @@ def _money(v, cur='INR'):
         return '%s0.00' % pre
 
 
+# --- Seller (SWEAT legal/GST identity). Override via settings.SWEAT_INVOICE_SELLER. ---
+def _seller():
+    from django.conf import settings as _s
+    base = {
+        'legal_name': 'SWEATFIT WELLNESS PRIVATE LIMITED',
+        'gstin': '27AAKCB0822E1Z1',
+        'pan': 'AAKCB0822E',
+        'cin': '',
+        'address': ('244/1952, Gurunanak Sabha, Motilalnagar RD No 1, '
+                    'Near Vibgyor School, Mumbai 400104, Maharashtra'),
+        'sac': '999723',
+        'state_code': '27',
+        'signatory': 'For SWEATFIT WELLNESS PRIVATE LIMITED',
+    }
+    base.update(getattr(_s, 'SWEAT_INVOICE_SELLER', None) or {})
+    return base
+
+
+def _alias_of(obj):
+    return getattr(getattr(obj, '_state', None), 'db', None) or get_tenant_db_alias() or 'default'
+
+
+def _user_display_name(u):
+    if not u:
+        return ''
+    for attr in ('full_name', 'get_full_name'):
+        v = getattr(u, attr, None)
+        if callable(v):
+            try:
+                v = v()
+            except Exception:
+                v = None
+        if v:
+            return str(v).strip()
+    fn = ' '.join(x for x in [getattr(u, 'first_name', '') or '', getattr(u, 'last_name', '') or ''] if x).strip()
+    return fn or (getattr(u, 'username', '') or getattr(u, 'phone', '') or '')
+
+
+def _member_billing(inv):
+    """Resolve (gstin, billing_name) for the customer: order's lead commercial profile first,
+    then the member's own stored billing details (UserProfile.address_json['billing'])."""
+    order = getattr(inv, 'order', None)
+    try:
+        lead = getattr(order, 'lead', None) if order else None
+        cp = getattr(lead, 'commercial_profile', None) if lead else None
+        if cp and (cp.gst_number or '').strip():
+            return cp.gst_number.strip(), (cp.billing_name or '').strip()
+    except Exception:
+        pass
+    try:
+        aj = getattr(inv.user_profile, 'address_json', None) or {}
+        billing = aj.get('billing') or {}
+        g = (billing.get('gstin') or '').strip()
+        if g:
+            return g, (billing.get('billing_name') or '').strip()
+    except Exception:
+        pass
+    return '', ''
+
+
+def _membership_window(inv):
+    try:
+        m = Membership.objects.using(_alias_of(inv)).filter(source_order=inv.order).order_by('-created_at').first()
+        if m:
+            a = m.start_date.strftime('%d %b, %Y') if m.start_date else ''
+            e = m.end_date.strftime('%d %b, %Y') if m.end_date else ''
+            return a, e
+    except Exception:
+        pass
+    return '', ''
+
+
+def _payment_rows(inv, cur):
+    rows = ''
+    try:
+        pays = (PaymentTransaction.objects.using(_alias_of(inv))
+                .filter(order=inv.order)
+                .exclude(status__in=['FAILED', 'INITIATED', 'CANCELLED', 'PENDING'])
+                .order_by('created_at'))
+        for p in pays:
+            d = p.paid_at or p.created_at
+            mode = escape((p.payment_method or p.provider or '').upper())
+            rows += ('<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td align="right">%s</td></tr>'
+                     % (d.strftime('%d/%m/%Y') if d else '', escape(p.provider_transaction_id or ''),
+                        mode, escape((p.status or '').title()), _money(p.amount, cur)))
+    except Exception:
+        pass
+    if not rows:
+        rows = '<tr><td colspan="5" align="center" class="muted">No payments recorded</td></tr>'
+    return rows
+
+
+def _fmt_pct(v):
+    q = (Decimal(str(v or 0))).quantize(Decimal('0.01'))
+    s = ('%f' % q).rstrip('0').rstrip('.')
+    return s or '0'
+
+
 def _render_pdf_html(inv, items):
     cur = inv.currency or 'INR'
+    seller = _seller()
     member = escape(_member_name(inv.user_profile))
+    member_id = escape(getattr(inv.user_profile, 'member_number', '') or '')
     branch = escape(getattr(inv.branch, 'name', '') or '')
     order_no = escape(getattr(inv.order, 'order_number', '') or '')
-    issued = inv.issued_at.strftime('%d %b %Y, %I:%M %p') if inv.issued_at else ''
+    bill_owner = escape(_user_display_name(getattr(inv.order, 'sold_by_user', None)))
+    issued = inv.issued_at.strftime('%d %b, %y') if inv.issued_at else ''
+    cust_gstin, _cust_billname = _member_billing(inv)
+    activation, expiry = _membership_window(inv)
+    sac = escape(seller.get('sac', '999723'))
+
+    # Items table rows: Package | SAC | Activation | Expiry | Rate | Discount | Qty | Amount
     rows = ''
     if items:
         for it in items:
@@ -195,55 +301,114 @@ def _render_pdf_html(inv, items):
             unit = _money(getattr(it, 'unit_price_snapshot', 0), cur)
             disc = _money(getattr(it, 'discount_amount', 0), cur)
             amt = _money(getattr(it, 'total_amount', 0), cur)
-            rows += ('<tr><td>%s</td><td align="center">%s</td><td align="right">%s</td>'
-                     '<td align="right">%s</td><td align="right">%s</td></tr>' % (nm, qty, unit, disc, amt))
+            rows += ('<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td align="right">%s</td>'
+                     '<td align="right">%s</td><td align="center">%s</td><td align="right">%s</td></tr>'
+                     % (nm, sac, escape(activation), escape(expiry), unit, disc, qty, amt))
     else:
-        rows = ('<tr><td>Membership</td><td align="center">1</td><td align="right">%s</td>'
-                '<td align="right">%s</td><td align="right">%s</td></tr>'
-                % (_money(inv.subtotal, cur), _money(inv.discount_amount, cur), _money(inv.total_amount, cur)))
+        rows = ('<tr><td>Membership</td><td>%s</td><td>%s</td><td>%s</td><td align="right">%s</td>'
+                '<td align="right">%s</td><td align="center">1</td><td align="right">%s</td></tr>'
+                % (sac, escape(activation), escape(expiry), _money(inv.subtotal, cur),
+                   _money(inv.discount_amount, cur), _money(inv.total_amount, cur)))
+
+    # GST split (intra-state, single Maharashtra GSTIN -> CGST + SGST). Taxable = total - tax.
+    tax = Decimal(str(inv.tax_amount or 0))
+    total = Decimal(str(inv.total_amount or 0))
+    taxable = total - tax
+    half_tax = (tax / Decimal('2')).quantize(Decimal('0.01'))
+    rate_each = _fmt_pct((tax / taxable * 100 / 2) if taxable > 0 else 0)
+    paid = Decimal('0')
+    try:
+        for p in (PaymentTransaction.objects.using(_alias_of(inv)).filter(order=inv.order)
+                  .exclude(status__in=['FAILED', 'INITIATED', 'CANCELLED', 'PENDING'])):
+            paid += Decimal(str(p.amount or 0))
+    except Exception:
+        paid = total if inv.status == 'PAID' else Decimal('0')
+    balance = total - paid
+
+    cust_gstin_row = ('<tr><td><b>Member GSTIN:</b> %s</td><td></td></tr>' % escape(cust_gstin)) if cust_gstin else ''
+    pay_rows = _payment_rows(inv, cur)
+
     return """<!doctype html><html><head><meta charset="utf-8"><style>
-@page { size: a4; margin: 1.6cm; }
-body { font-family: Helvetica; color: #1a1a1a; font-size: 11px; }
-.brand { font-size: 24px; font-weight: bold; letter-spacing: 1px; }
-.muted { color: #888; font-size: 10px; }
-.hr { border-bottom: 1.5px solid #222; margin: 8px 0 12px 0; }
+@page { size: a4; margin: 1.3cm; }
+body { font-family: Helvetica; color: #1a1a1a; font-size: 10px; }
+.brand { font-size: 20px; font-weight: bold; color: #c0202a; }
+.legal { font-size: 12px; font-weight: bold; }
+.muted { color: #666; font-size: 9px; }
+.big { font-size: 20px; font-weight: bold; }
 table { width: 100%%; border-collapse: collapse; }
-.meta td { padding: 2px 0; font-size: 11px; }
-.items th { background-color: #f3f3f3; text-align: left; padding: 7px 8px; font-size: 10px; color: #555; border-bottom: 1px solid #ccc; }
-.items td { padding: 7px 8px; border-bottom: 1px solid #eee; }
-.tot td { padding: 4px 8px; color: #555; }
-.grand td { font-size: 14px; font-weight: bold; color: #111; border-top: 1.5px solid #ccc; padding-top: 8px; }
-.tag { color: %(sc)s; font-weight: bold; font-size: 11px; }
-.ft { color: #aaa; font-size: 9px; text-align: center; margin-top: 24px; }
+.meta td { padding: 2px 0; font-size: 10px; vertical-align: top; }
+.items th { background-color: #1a1a2e; color: #fff; text-align: left; padding: 6px 6px; font-size: 9px; }
+.items td { padding: 6px 6px; border-bottom: 1px solid #eee; font-size: 9px; }
+.tot td { padding: 3px 6px; color: #333; }
+.grand td { font-size: 12px; font-weight: bold; color: #111; border-top: 1px solid #999; }
+.pay th { background:#f3f3f3; border:1px solid #ccc; padding:5px; font-size:8.5px; text-align:left; }
+.pay td { border:1px solid #ddd; padding:5px; font-size:8.5px; }
+.tag { font-weight: bold; }
+.ft { color: #aaa; font-size: 8px; text-align: center; margin-top: 16px; }
 </style></head><body>
 <table><tr>
-  <td><div class="brand">SWEAT</div><div class="muted">Tax Invoice</div></td>
-  <td align="right"><div class="tag">%(status)s</div><div class="muted">%(inv_no)s</div></td>
+  <td width="60%%">
+    <div class="brand">SWEAT</div>
+    <div class="legal">%(legal)s</div>
+    <div class="muted">%(address)s</div>
+    <div class="muted"><b>GSTIN:</b> %(gstin)s &nbsp; <b>PAN:</b> %(pan)s</div>
+    <div class="muted"><b>CIN:</b> %(cin)s</div>
+  </td>
+  <td align="right" valign="top">
+    <div class="big">Tax Invoice</div>
+    <div class="muted">%(inv_no)s</div>
+    <div class="tag">%(status)s</div>
+    <div class="muted"><b>Invoice Date:</b> %(issued)s</div>
+    <div class="muted"><b>Bill Owner:</b> %(bill_owner)s</div>
+    <div class="muted">%(branch)s</div>
+  </td>
 </tr></table>
-<div class="hr"></div>
+<br/>
 <table class="meta">
-  <tr><td><b>Billed To:</b> %(member)s</td><td align="right"><b>Date:</b> %(issued)s</td></tr>
-  <tr><td><b>Branch:</b> %(branch)s</td><td align="right"><b>Order:</b> %(order_no)s</td></tr>
+  <tr><td><b>Bill To</b></td><td align="right"><b>Order:</b> %(order_no)s</td></tr>
+  <tr><td><b>Name:</b> %(member)s</td><td></td></tr>
+  <tr><td><b>Member ID:</b> %(member_id)s</td><td></td></tr>
+  %(cust_gstin_row)s
 </table>
 <br/>
 <table class="items">
-  <tr><th>Description</th><th align="center">Qty</th><th align="right">Unit</th><th align="right">Discount</th><th align="right">Amount</th></tr>
+  <tr><th># Package</th><th>SAC Code</th><th>Activation Date</th><th>Expiry Date</th>
+      <th align="right">Rate</th><th align="right">Discount</th><th align="center">Qty</th><th align="right">Amount</th></tr>
   %(rows)s
 </table>
 <br/>
+<table><tr><td width="55%%"></td><td>
 <table class="tot">
-  <tr><td align="right">Subtotal</td><td align="right" width="140">%(subtotal)s</td></tr>
-  <tr><td align="right">Discount</td><td align="right">- %(discount)s</td></tr>
-  <tr><td align="right">Tax</td><td align="right">%(tax)s</td></tr>
-  <tr class="grand"><td align="right">Total Paid</td><td align="right">%(total)s</td></tr>
+  <tr><td align="right">Sub Total</td><td align="right" width="110">%(subtotal)s</td></tr>
+  <tr><td align="right">CGST %(rate_each)s%%</td><td align="right">%(half_tax)s</td></tr>
+  <tr><td align="right">SGST %(rate_each)s%%</td><td align="right">%(half_tax)s</td></tr>
+  <tr class="grand"><td align="right">Total</td><td align="right">%(total)s</td></tr>
+  <tr><td align="right">Payment Made</td><td align="right">%(paid)s</td></tr>
+  <tr><td align="right">Balance Due</td><td align="right">%(balance)s</td></tr>
 </table>
+</td></tr></table>
+<br/>
+<div class="muted"><b>Payments Received</b></div>
+<table class="pay">
+  <tr><th>Date</th><th>Payment ID</th><th>Payment Mode</th><th>Payment Status</th><th align="right">Amount</th></tr>
+  %(pay_rows)s
+</table>
+<br/><br/>
+<table><tr>
+  <td class="muted"><b>Terms &amp; Conditions</b><br/>%(signatory)s<br/>Authorised Signatory: -</td>
+  <td align="right" class="muted" valign="bottom">Member's Signature: -</td>
+</tr></table>
 <div class="ft">This is a computer-generated invoice.</div>
 </body></html>""" % {
+        'legal': escape(seller['legal_name']), 'address': escape(seller['address']),
+        'gstin': escape(seller['gstin']), 'pan': escape(seller['pan']), 'cin': escape(seller.get('cin', '') or '-'),
+        'signatory': escape(seller.get('signatory', '')),
         'inv_no': escape(inv.invoice_number or ''), 'order_no': order_no, 'issued': escape(issued),
-        'member': member, 'branch': branch, 'status': escape(inv.status or ''),
-        'sc': '#0a7d33' if inv.status == 'PAID' else '#b45309', 'rows': rows,
-        'subtotal': _money(inv.subtotal, cur), 'discount': _money(inv.discount_amount, cur),
-        'tax': _money(inv.tax_amount, cur), 'total': _money(inv.total_amount, cur),
+        'member': member, 'member_id': member_id, 'branch': branch, 'bill_owner': bill_owner,
+        'status': escape(inv.status or ''), 'cust_gstin_row': cust_gstin_row, 'rows': rows,
+        'subtotal': _money(taxable, cur), 'rate_each': rate_each, 'half_tax': _money(half_tax, cur),
+        'total': _money(total, cur), 'paid': _money(paid, cur), 'balance': _money(balance, cur),
+        'pay_rows': pay_rows,
     }
 
 

@@ -107,6 +107,11 @@ def _int_if_whole(v):
 # is hidden from the app entirely. The threshold is measured on BASE/home sessions ONLY:
 # passport (cross-branch) is a cap WITHIN the base, not additive (a 144 + 29-passport pack
 # still counts as 144). Program list and threshold are overridable via settings.
+MEGAPACK_EXTENSION_BLOCK_MSG = (
+    "Validity extension is not available for this package. You may activate your next available package or purchase a new package to continue your Sweat journey."
+)
+
+
 def _is_megapack_restricted(program, home_allocated_units):
     """True for an over-allocated pack on a restricted program (default: Bootcamp, strictly >144 base)."""
     from django.conf import settings as _dj
@@ -4118,6 +4123,12 @@ class MobileMyCreditsView(APIView):
 
         from .services_bookings import BookingWaitlistAttendanceService
 
+        # One-time start-date-change fee (fresh-date policy); surfaced on upcoming packs.
+        from .models_govern import OrganizationSettings as _OrgSettingsSDC
+        _os_sdc = _OrgSettingsSDC.objects.using(alias).first()
+        _sdc_cfg = (getattr(_os_sdc, 'membership_config', {}) or {}).get('start_date_change', {}) or {}
+        _sdc_fee = float(Decimal(str(_sdc_cfg.get('fee', '199.00') or '199.00')))
+
         packs = []
         total_remaining_credits = 0.0
         active_remaining_credits = 0.0
@@ -4234,6 +4245,11 @@ class MobileMyCreditsView(APIView):
                 'near_expiry': effective_status == 'ACTIVE' and (days_left <= 7 or (not is_unlimited and remaining <= 2)),
                 'can_renew': effective_status in ('ACTIVE', 'EXPIRED'),
                 'is_extension_restricted': _mp_restricted,
+                'can_extend': not _mp_restricted,
+                'extension_message': (MEGAPACK_EXTENSION_BLOCK_MSG if _mp_restricted else ''),
+                'is_fresh_upcoming': effective_status == 'UPCOMING',
+                'can_change_start_date': effective_status == 'UPCOMING' and consumed == 0,
+                'start_date_change_fee': _sdc_fee,
                 'perks': _m_perks,
                 'guest_passes': _m_guest,
                 'passport': _passport,
@@ -5185,6 +5201,19 @@ class MobileCheckoutVerifyView(APIView):
                             membership=m_to_react,
                             days=int(_r_days) if _r_days else None,
                             reason_text=f"Self-service post-expiry reactivation (Order {order.order_number})",
+                            approved_by_user=user,
+                            db_alias=alias,
+                        )
+
+                elif action_type == 'START_DATE_CHANGE' or order.order_type == 'START_DATE_CHANGE':
+                    m_id = meta.get('membership_id')
+                    new_sd = meta.get('new_start_date')
+                    m_to_chg = Membership.objects.using(alias).filter(id=m_id).first() if m_id else None
+                    if m_to_chg and new_sd:
+                        membership = MembershipLifecycleService.change_start_date(
+                            membership=m_to_chg,
+                            new_start_date=new_sd,
+                            reason_text=f"Self-service one-time start-date change (Order {order.order_number})",
                             approved_by_user=user,
                             db_alias=alias,
                         )
@@ -6951,7 +6980,9 @@ class MobileMembershipActionsView(APIView):
             'reactivation_options': reactivation_options,
             'extend_options': {
                 'enabled': ext_cfg.get('enabled', True) and not _mp_restricted,
+                'can_extend': ext_cfg.get('enabled', True) and not _mp_restricted,
                 'restricted': _mp_restricted,
+                'message': (MEGAPACK_EXTENSION_BLOCK_MSG if _mp_restricted else ''),
                 'available_options': ext_options_list,
                 'min_days': ext_min_days,
                 'max_days': ext_max_days,
@@ -7668,7 +7699,7 @@ class MobileMembershipExtendView(APIView):
 
         # Over-allocated Bootcamp mega-pack (>144 base sessions): extension is not permitted.
         if _membership_is_megapack_restricted(active_m, alias):
-            return Response({'detail': 'This package cannot be extended.'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': MEGAPACK_EXTENSION_BLOCK_MSG, 'code': 'EXTENSION_NOT_AVAILABLE'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Resolve authoritative policy config
         pol_cfg = MembershipLifecycleService.get_policy_config(active_m.organization, db_alias=alias)
@@ -7868,6 +7899,181 @@ class MobileMembershipExtendView(APIView):
             'days': days,
             'current_end_date': str(active_m.end_date) if active_m.end_date else None,
             'detail': f"Extension order for {days} days created. Complete payment to extend your validity.",
+            'requires_payment': True,
+        }, status=status.HTTP_201_CREATED)
+
+
+class MobileMembershipStartDateChangeView(APIView):
+    """
+    One-time start-date change for an UPCOMING (fresh/next) package.
+
+    GET  /api/v1/mobile/memberships/change-start-date/?membership_id=UUID
+         -> eligibility + ₹fee quote for changing the start date.
+    POST /api/v1/mobile/memberships/change-start-date/  { membership_id, new_start_date, reason? }
+         -> creates a PENDING_PAYMENT order; on payment (MobileCheckoutVerifyView) the pack's
+            start date moves to the chosen fresh date and the full validity window shifts with it.
+
+    One-time per pack for member self-service (CRM staff can change dates separately, fee waivable).
+    """
+    permission_classes = [IsAuthenticated]
+
+    def _ctx(self, request):
+        user = request.user
+        alias, _ = _resolve_mobile_tenant_and_db(request)
+        if not alias:
+            alias = getattr(user._state, 'db', None) or get_tenant_db_alias() or 'default'
+        profile = _get_or_create_user_profile(user, alias)
+        return user, alias, profile
+
+    def _fee(self, membership, alias):
+        from .models_govern import OrganizationSettings
+        os_obj = None
+        if getattr(membership, 'organization', None):
+            os_obj = OrganizationSettings.objects.using(alias).filter(organization=membership.organization).first()
+        if not os_obj:
+            os_obj = OrganizationSettings.objects.using(alias).first()
+        cfg = (getattr(os_obj, 'membership_config', {}) or {}).get('start_date_change', {}) or {}
+        gross = Decimal(str(cfg.get('fee', '199.00') or '199.00'))
+        tax_pct = Decimal(str(cfg.get('tax_pct', getattr(os_obj, 'tax_rate_pct', 18.0) or 18.0)))
+        base, tax, total = MembershipLifecycleService.split_charge_tax(gross, tax_pct, inclusive=True)
+        return base, tax, total, tax_pct
+
+    def _eligibility(self, membership, alias):
+        today = timezone.now().date()
+        reasons = []
+        if membership.status != 'ACTIVE':
+            reasons.append('This pack is not in a state where its start date can be changed.')
+        is_upcoming = bool(membership.start_date and membership.start_date > today)
+        if not is_upcoming:
+            reasons.append('Start date can only be changed for a pack that has not started yet.')
+        consumed = sum(float(e.consumed_units or 0.0) for e in membership.entitlements.all())
+        if consumed > 0:
+            reasons.append('Start date cannot be changed once sessions have been used.')
+        already = Order.objects.using(alias).filter(
+            user_profile=membership.user_profile,
+            order_type='START_DATE_CHANGE',
+            status='PAID',
+            notes__contains=str(membership.id),
+        ).exists()
+        if already:
+            reasons.append('The one-time start-date change has already been used for this pack.')
+        return (len(reasons) == 0), reasons, is_upcoming
+
+    def get(self, request):
+        user, alias, profile = self._ctx(request)
+        mid = request.query_params.get('membership_id')
+        m = Membership.objects.using(alias).filter(id=mid, user_profile=profile).first() if mid else None
+        if not m:
+            return Response({'detail': 'Membership not found.'}, status=status.HTTP_404_NOT_FOUND)
+        eligible, reasons, is_upcoming = self._eligibility(m, alias)
+        base, tax, total, _tax_pct = self._fee(m, alias)
+        window_days = (m.end_date - m.start_date).days if (m.start_date and m.end_date) else None
+        return Response({
+            'membership_id': str(m.id),
+            'can_change_start_date': eligible,
+            'reasons': reasons,
+            'is_upcoming': is_upcoming,
+            'current_start_date': m.start_date.isoformat() if m.start_date else None,
+            'current_end_date': m.end_date.isoformat() if m.end_date else None,
+            'validity_days': window_days,
+            'fee': float(total),
+            'fee_base': float(base),
+            'fee_tax': float(tax),
+            'currency': 'INR',
+            'note': 'Pick any future date — your pack restarts fresh for its full validity from that date.',
+        }, status=status.HTTP_200_OK)
+
+    def post(self, request):
+        user, alias, profile = self._ctx(request)
+        mid = request.data.get('membership_id')
+        new_start = (request.data.get('new_start_date') or '').strip()
+        reason = (request.data.get('reason') or 'Member requested a fresh start date.').strip()
+        m = Membership.objects.using(alias).filter(id=mid, user_profile=profile).first() if mid else None
+        if not m:
+            return Response({'detail': 'Membership not found.'}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            nd = date.fromisoformat(new_start[:10])
+        except Exception:
+            return Response({'detail': 'new_start_date (YYYY-MM-DD) is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        if nd < timezone.now().date():
+            return Response({'detail': 'New start date cannot be in the past.'}, status=status.HTTP_400_BAD_REQUEST)
+        eligible, reasons, _ = self._eligibility(m, alias)
+        if not eligible:
+            return Response(
+                {'detail': ' '.join(reasons), 'code': 'START_DATE_CHANGE_NOT_ELIGIBLE'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        base, tax, total, tax_pct = self._fee(m, alias)
+        metadata_dict = {
+            'action_type': 'START_DATE_CHANGE',
+            'membership_id': str(m.id),
+            'new_start_date': nd.isoformat(),
+            'reason': reason,
+        }
+        with transaction.atomic(using=alias):
+            order_num = f"SDC-{uuid.uuid4().hex[:8].upper()}"
+            order = Order.objects.using(alias).create(
+                branch=m.home_branch,
+                user_profile=profile,
+                order_number=order_num,
+                order_type='START_DATE_CHANGE',
+                source='MOBILE_APP',
+                status='PENDING_PAYMENT',
+                subtotal=base,
+                discount_amount=Decimal('0.00'),
+                reward_amount=Decimal('0.00'),
+                tax_amount=tax,
+                total_amount=total,
+                currency='INR',
+                notes=json.dumps(metadata_dict),
+            )
+            OrderItem.objects.using(alias).create(
+                order=order,
+                item_type='PACKAGE',
+                item_name_snapshot=f"Start-date change to {nd.isoformat()}",
+                quantity=Decimal('1.00'),
+                unit_price_snapshot=base,
+                tax_percent_snapshot=tax_pct,
+                tax_amount=tax,
+                total_amount=total,
+            )
+
+        amount_paise = RazorpayService.convert_inr_to_paise(total)
+        key_id = 'rzp_test_placeholder'
+        rzp_order_id = f"order_test_{order.order_number}"
+        if RazorpayService.is_configured(db_alias=alias) and amount_paise > 0:
+            key_id, _ = RazorpayService.get_credentials(db_alias=alias)
+            try:
+                rzp_order = RazorpayService.create_order(
+                    amount_paise=amount_paise,
+                    receipt=order.order_number,
+                    currency=order.currency,
+                    notes={
+                        'internal_order_id': str(order.id),
+                        'user_id': str(user.id),
+                        'order_number': order.order_number,
+                        'order_type': 'START_DATE_CHANGE',
+                    },
+                    db_alias=alias,
+                )
+                rzp_order_id = rzp_order['id']
+                order.gateway_order_id = rzp_order_id
+                order.save(using=alias, update_fields=['gateway_order_id', 'updated_at'])
+            except Exception as e:
+                logger.error("Razorpay order creation failed for start-date change: %s", e)
+                rzp_order_id = f"order_test_{order.order_number}"
+
+        return Response({
+            'order_id': str(order.id),
+            'order_number': order.order_number,
+            'razorpay_order_id': rzp_order_id,
+            'status': order.status,
+            'amount': float(total),
+            'amount_paise': amount_paise,
+            'currency': order.currency,
+            'razorpay_key_id': key_id,
+            'new_start_date': nd.isoformat(),
+            'detail': 'Start-date change order created. Complete payment to apply your fresh start date.',
             'requires_payment': True,
         }, status=status.HTTP_201_CREATED)
 

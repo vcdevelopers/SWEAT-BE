@@ -1657,6 +1657,91 @@ class MembershipLifecycleService:
 
     @classmethod
     @transaction.atomic
+    def change_start_date(
+        cls,
+        membership: Membership,
+        new_start_date,
+        reason_text: Optional[str] = None,
+        approved_by_user: Optional[TenantUser] = None,
+        db_alias: Optional[str] = None,
+    ) -> Membership:
+        """
+        Move a membership's start date to a fresh date, preserving the pack's full
+        validity-window length (end date shifts by the same number of days) and
+        re-aligning every live entitlement's validity window to the new window.
+        Caller charges/waives the fee; this only applies the date move.
+        """
+        alias = db_alias or get_current_tenant_db_alias() or 'default'
+        if isinstance(new_start_date, str):
+            new_start_date = date.fromisoformat(new_start_date[:10])
+        today = timezone.now().date()
+        if new_start_date < today:
+            raise ValidationError("New start date cannot be in the past.")
+        if not membership.start_date or not membership.end_date:
+            raise ValidationError("Membership has no validity window to change.")
+        old_start = membership.start_date
+        old_end = membership.end_date
+        if new_start_date == old_start:
+            raise ValidationError("New start date is the same as the current start date.")
+        duration = old_end - old_start
+        new_end = new_start_date + duration
+        old_status = membership.status
+
+        membership.start_date = new_start_date
+        membership.end_date = new_end
+        if membership.original_end_date == old_end:
+            membership.original_end_date = new_end
+        if membership.status == 'EXPIRED':
+            membership.status = 'ACTIVE'
+        membership.save(
+            using=alias,
+            update_fields=['start_date', 'end_date', 'original_end_date', 'status', 'updated_at'],
+        )
+
+        start_dt = timezone.make_aware(datetime.combine(new_start_date, datetime.min.time()))
+        end_dt = timezone.make_aware(datetime.combine(new_end, datetime.max.time()))
+        membership.entitlements.filter(status__in=['ACTIVE', 'EXPIRED']).update(
+            valid_from=start_dt, valid_until=end_dt, status='ACTIVE', updated_at=timezone.now()
+        )
+
+        MembershipStatusHistory.objects.using(alias).create(
+            membership=membership,
+            from_status=old_status,
+            to_status=membership.status,
+            reason_code='START_DATE_CHANGED',
+            reason_text=(
+                f"Start date changed from {old_start} to {new_start_date} "
+                f"(end {old_end} -> {new_end}; {duration.days}-day window preserved). "
+                f"{reason_text or ''}".strip()
+            ),
+            changed_by_user=approved_by_user,
+        )
+        try:
+            from .audit_engine import UnifiedAuditEngine
+            member_user = membership.user_profile.user if membership.user_profile else None
+            member_name = (
+                f"{member_user.first_name} {member_user.last_name}".strip()
+                if member_user else str(membership.user_profile_id)
+            )
+            pkg_name = membership.package.name if membership.package else "Membership"
+            UnifiedAuditEngine.record_activity(
+                action_code='MEMBERSHIP.START_DATE_CHANGED',
+                action_category='MEMBERSHIP',
+                action_verb='UPDATED',
+                module='MEMBERS',
+                description=(
+                    f"Start date of {pkg_name} for {member_name} changed to "
+                    f"{new_start_date} (now valid until {new_end})."
+                ),
+                actor_user=approved_by_user,
+                db_alias=alias,
+            )
+        except Exception as _ae:
+            logger.warning("start-date-change audit log failed: %s", _ae)
+        return membership
+
+    @classmethod
+    @transaction.atomic
     def extend_membership(
         cls,
         membership: Membership,

@@ -2586,6 +2586,35 @@ class MemberViewSet(viewsets.ViewSet):
                 return m_qs.filter(trial_q)
             return m_qs
 
+        def _apply_membership_scope_filters(m_qs):
+            if branch_ids_param:
+                b_ids = [b.strip() for b in branch_ids_param.split(',') if b.strip()]
+                if b_ids:
+                    m_qs = m_qs.filter(
+                        Q(home_branch_id__in=b_ids)
+                        | Q(purchase_branch_id__in=b_ids)
+                        | Q(user_profile__preferred_branch_id__in=b_ids)
+                    )
+            elif location and location not in ['all', 'ALL']:
+                m_qs = m_qs.filter(
+                    Q(home_branch_id=location)
+                    | Q(purchase_branch_id=location)
+                    | Q(user_profile__preferred_branch_id=location)
+                )
+            if program_ids_param:
+                p_ids = [p.strip() for p in program_ids_param.split(',') if p.strip()]
+                if p_ids:
+                    m_qs = m_qs.filter(program_id__in=p_ids)
+            elif program_id and program_id not in ['all', 'ALL']:
+                m_qs = m_qs.filter(program_id=program_id)
+            if package_ids_param:
+                pkg_ids = [p.strip() for p in package_ids_param.split(',') if p.strip()]
+                if pkg_ids:
+                    m_qs = m_qs.filter(package_id__in=pkg_ids)
+            elif package_id and package_id not in ['all', 'ALL']:
+                m_qs = m_qs.filter(package_id=package_id)
+            return m_qs
+
         # Active freeze membership IDs
         active_freeze_mem_ids = set(MembershipFreeze.objects.using(alias).filter(
             status='ACTIVE',
@@ -2617,6 +2646,7 @@ class MemberViewSet(viewsets.ViewSet):
                     id__in=active_freeze_mem_ids
                 )
                 m_qs = _apply_plan_type_to_membership_qs(m_qs)
+                m_qs = _apply_membership_scope_filters(m_qs)
                 active_profile_ids_cache = set(m_qs.values_list('user_profile_id', flat=True))
             return active_profile_ids_cache
 
@@ -2741,6 +2771,7 @@ class MemberViewSet(viewsets.ViewSet):
                     id__in=active_freeze_mem_ids
                 )
                 exp_soon_qs = _apply_plan_type_to_membership_qs(exp_soon_qs)
+                exp_soon_qs = _apply_membership_scope_filters(exp_soon_qs)
                 exp_ids = set(exp_soon_qs.values_list('user_profile_id', flat=True))
                 qs = qs.filter(id__in=exp_ids)
             elif quick_view == 'expired':
@@ -2756,6 +2787,7 @@ class MemberViewSet(viewsets.ViewSet):
                     user_profile_id__in=excluded_ids
                 )
                 exp_qs = _apply_plan_type_to_membership_qs(exp_qs)
+                exp_qs = _apply_membership_scope_filters(exp_qs)
                 exp_profile_ids = set(exp_qs.values_list('user_profile_id', flat=True))
 
                 if plan_type in ('memberships_only', 'paid', 'trial_only', 'trial'):

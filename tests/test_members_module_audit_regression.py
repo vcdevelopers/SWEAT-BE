@@ -791,3 +791,146 @@ class MembersModuleAuditRegressionTestCase(APITestCase):
         ids = {r['id'] for r in res.json()['results']}
         self.assertIn(str(paid_exp_soon.id), ids)
         self.assertNotIn(str(trial_exp_soon.id), ids)
+
+    def test_renewals_program_package_and_branch_scope_filters(self):
+        """
+        GET /api/v1/tenant/members/ with quick_view=expiring_soon|expired or status=ACTIVE
+        scopes program_id, package_id, and branch_id to the matching membership row
+        so historical memberships in another program/package do not cause false positives.
+        """
+        today = timezone.now().date()
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {self.admin_token}",
+            HTTP_X_TENANT_SLUG=self.tenant.slug,
+        )
+
+        loc_other = Location.objects.using('tenant_test').create(
+            organization=self.org, name="Other City", code="OTH"
+        )
+        branch_other = Branch.objects.using('tenant_test').create(
+            organization=self.org, location=loc_other, name="Branch Two", code="BR2", status="ACTIVE"
+        )
+        prog_yoga = Program.objects.using('tenant_test').create(
+            organization=self.org, category=self.cat, name="Yoga Flow", code="YOGA", status="ACTIVE"
+        )
+        pkg_yoga = Package.objects.using('tenant_test').create(
+            organization=self.org, program=prog_yoga, name="Yoga 6M", code="YOGA6M", status="ACTIVE"
+        )
+        pkg_yoga_v1 = PackageVersion.objects.using('tenant_test').create(
+            package=pkg_yoga,
+            version_number=1,
+            name_snapshot="Yoga 6M",
+            duration_value=6,
+            duration_unit="MONTH",
+            total_days=180,
+            is_trial=False,
+            is_trial_package=False,
+            status="ACTIVE",
+            effective_from=timezone.now(),
+            created_by_user=self.admin_user,
+        )
+
+        # Member with an EXPIRED Yoga membership AND an EXPIRING SOON Standard membership
+        u_multi = TenantUser.objects.using('tenant_test').create(
+            email="multi@audit.test",
+            username="user_multi",
+            first_name="Multi",
+            last_name="Member",
+            status="ACTIVE",
+            organization=self.org,
+        )
+        prof_multi = UserProfile.objects.using('tenant_test').create(
+            user=u_multi,
+            member_number="MEM-MULTI",
+            preferred_branch=self.branch,
+            member_status="ACTIVE",
+            member_type="MEMBER",
+        )
+        Membership.objects.using('tenant_test').create(
+            user_profile=prof_multi,
+            program=prog_yoga,
+            package=pkg_yoga,
+            package_version=pkg_yoga_v1,
+            purchase_branch=self.branch,
+            home_branch=self.branch,
+            membership_number="MS-MULTI-YOGA",
+            start_date=today - timedelta(days=200),
+            end_date=today - timedelta(days=20),
+            status="EXPIRED",
+        )
+        Membership.objects.using('tenant_test').create(
+            user_profile=prof_multi,
+            program=self.prog,
+            package=self.pkg_standard,
+            package_version=self.pkg_std_v1,
+            purchase_branch=self.branch,
+            home_branch=self.branch,
+            membership_number="MS-MULTI-STD",
+            start_date=today - timedelta(days=25),
+            end_date=today + timedelta(days=5),
+            status="ACTIVE",
+        )
+
+        # Member on Yoga expiring soon at branch_other
+        u_yoga_b2 = TenantUser.objects.using('tenant_test').create(
+            email="yogab2@audit.test",
+            username="user_yogab2",
+            first_name="Yoga",
+            last_name="BranchTwo",
+            status="ACTIVE",
+            organization=self.org,
+        )
+        prof_yoga_b2 = UserProfile.objects.using('tenant_test').create(
+            user=u_yoga_b2,
+            member_number="MEM-YOGAB2",
+            preferred_branch=branch_other,
+            member_status="ACTIVE",
+            member_type="MEMBER",
+        )
+        Membership.objects.using('tenant_test').create(
+            user_profile=prof_yoga_b2,
+            program=prog_yoga,
+            package=pkg_yoga,
+            package_version=pkg_yoga_v1,
+            purchase_branch=branch_other,
+            home_branch=branch_other,
+            membership_number="MS-YOGAB2",
+            start_date=today - timedelta(days=170),
+            end_date=today + timedelta(days=10),
+            status="ACTIVE",
+        )
+
+        # 1. expiring_soon + program_id=Yoga -> prof_yoga_b2 only (NOT prof_multi!)
+        res = self.client.get(
+            f"/api/v1/tenant/members/?quick_view=expiring_soon&plan_type=memberships_only&program_id={prog_yoga.id}"
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        ids = {r['id'] for r in res.json()['results']}
+        self.assertIn(str(prof_yoga_b2.id), ids)
+        self.assertNotIn(str(prof_multi.id), ids)
+
+        # 2. expiring_soon + package_id=pkg_standard -> prof_multi only
+        res = self.client.get(
+            f"/api/v1/tenant/members/?quick_view=expiring_soon&plan_type=memberships_only&package_id={self.pkg_standard.id}"
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        ids = {r['id'] for r in res.json()['results']}
+        self.assertIn(str(prof_multi.id), ids)
+        self.assertNotIn(str(prof_yoga_b2.id), ids)
+
+        # 3. expiring_soon + branch_id=branch_other + program_id=Yoga -> prof_yoga_b2 only
+        res = self.client.get(
+            f"/api/v1/tenant/members/?quick_view=expiring_soon&plan_type=memberships_only&branch_id={branch_other.id}&program_id={prog_yoga.id}"
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        ids = {r['id'] for r in res.json()['results']}
+        self.assertEqual(ids, {str(prof_yoga_b2.id)})
+
+        # 4. status=ACTIVE + program_id=Yoga -> prof_yoga_b2 only (NOT prof_multi)
+        res = self.client.get(
+            f"/api/v1/tenant/members/?status=ACTIVE&plan_type=memberships_only&program_id={prog_yoga.id}"
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        ids = {r['id'] for r in res.json()['results']}
+        self.assertIn(str(prof_yoga_b2.id), ids)
+        self.assertNotIn(str(prof_multi.id), ids)
